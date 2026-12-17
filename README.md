@@ -2,7 +2,7 @@
 
 [使用说明](docs/使用说明.md) · [配置说明](docs/配置说明.md) · [事件树](docs/事件树.md) · [数据库结构](docs/数据库结构.md)
 
-面向个人和小群的 Go 聊天 Bot，通过 NapCat 的 OneBot v11 正向 WebSocket 收发消息，使用 PostgreSQL 保存会话、工具调用与发送记录。
+面向个人和小群的 Go 聊天 Bot，通过 NapCat 的 OneBot v11 正向 WebSocket 收发消息，对接 OpenAI 兼容协议模型接口，使用 PostgreSQL 保存会话、工具调用与发送记录。
 
 ---
 
@@ -46,7 +46,7 @@ go run ./cmd/bot -config .config
 ```
 
 - `-config` 指定配置目录（默认 `.config`）；`-check` 仅校验本地配置后退出。
-- 模型目录通过 `GET <base_url>/models` 获取，对话请求发送至 `POST <base_url>/chat/completions`（仅发送 `model`、`messages` 与存在工具时的 `tools`，不发送输出 token 上限参数）。
+- 模型渠道基于 **OpenAI 兼容协议**：目录通过 `GET <base_url>/models` 获取，对话请求发送至 `POST <base_url>/chat/completions`（仅发送 `model`、`messages` 与存在工具时的 `tools`，不发送输出 token 上限参数）。
 - 启动后提供轻量实时日志面板（默认 `127.0.0.1:18080`，可在 `app.json` 修改或设为 `"off"` 关闭）。
 
 ---
