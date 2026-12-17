@@ -1,0 +1,6 @@
+[
+  {
+    "provider": "o_deepseek",
+    "model": "deepseek-flash"
+  }
+]

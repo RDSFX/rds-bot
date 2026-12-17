@@ -1,0 +1,13 @@
+{
+  "concurrency": 4,
+  "queue_per_session": 8,
+  "pending": 128,
+  "sessions": 64,
+  "turn_seconds": 180,
+  "request_seconds": 60,
+  "steps": 8,
+  "input_bytes": 16000,
+  "tool_bytes": 16000,
+  "context_bytes": 131072,
+  "reply_chunk_chars": 500
+}

@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "shadow_mode": false,
+  "groups": [""],
+  "provider": "o_deepseek",
+  "model": "deepseek-flash",
+  "window_messages": 50,
+  "window_seconds": 600,
+  "context_bytes": 12288,
+  "debounce_ms": 1500,
+  "max_wait_ms": 5000,
+  "request_seconds": 30,
+  "max_reply_chars": 100,
+  "max_replies_per_minute": 10,
+  "max_tool_steps": 8
+}

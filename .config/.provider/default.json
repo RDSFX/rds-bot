@@ -1,0 +1,7 @@
+{
+  "chat": "o_deepseek",
+  "vision": {
+    "provider": "",
+    "model": ""
+  }
+}
