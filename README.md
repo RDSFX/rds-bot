@@ -94,7 +94,7 @@ go run ./cmd/bot -config .config
 | `run_command` | 执行技能脚本（`allow_shell: true` 时也可通过 `command` 执行通用 Shell 命令） |
 
 - **`web_provider`**：引用 `.provider/.chat/` 下的官方 DeepSeek 渠道（如 `o_deepseek`），供 `web_search`、`web_fetch` 与 `transcribe_audio` 共用地址与密钥轮询（单次超时 30 秒，留空关闭）。
-- **语音与图片**：OneBot 语音经 `get_record` 转 WAV（支持 WAV/Ogg，上限 8 MiB）后调用 `POST /tools/asr` 转写；图片最多 4 张（常规图片单张上限 5 MiB，GIF 原样直传不转码、上限放宽至 20 MiB），按 `no_vision_models.json` 与 `vision` 配置决定直传或先解读，且触发识图/直传与结果均写入实时日志面板（详见[事件树](docs/事件树.md#e06)）。
+- **语音与图片**：OneBot 语音经 `get_record` 转 WAV（支持 WAV/Ogg，上限 8 MiB）后调用 `POST /tools/asr` 转写；图片最多 4 张（常规图片单张上限 5 MiB，GIF 原样直传不转码、上限放宽至 20 MiB），按 `no_vision_models.json` 与 `vision` 配置决定直传或先解读，独立识图超时由 `limits.json` 的 `vision_seconds`（默认 90 秒）统一控制，且触发识图/直传与结果均写入实时日志面板（详见[事件树](docs/事件树.md#e06)）。
 - **技能与环境**：[skills/](skills/) 存放标准流程 skill，[.config/.skills/](.config/.skills/) 存放 skill 依赖配置（通过 `RDS_SKILLS_CONFIG` 传入脚本）；运行优先使用 `skills/.venv`，未创建时回退至系统 `python`。
 - **回复格式**：普通模型回复在发送前自动清理 Markdown，并按 `limits.json` 的 `reply_chunk_chars`（默认 500 字符，段间间隔 300ms）分段发送，数据库保存原文。
 

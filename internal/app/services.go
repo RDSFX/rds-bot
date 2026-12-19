@@ -83,7 +83,7 @@ func RegisterConfiguredTools(r *Registry, c Config) error {
 		}
 	}
 	if c.Default.Vision.Enabled() {
-		if err := addTool(r, "understand_image", "根据问题分析当前消息和引用中的图片", `{"type":"object","properties":{"question":{"type":"string"}},"required":["question"],"additionalProperties":false}`, func(ctx context.Context, t *toolTask, b json.RawMessage) (ToolResult, error) {
+		if err := addToolWithTimeout(r, "understand_image", "根据问题分析当前消息和引用中的图片", `{"type":"object","properties":{"question":{"type":"string"}},"required":["question"],"additionalProperties":false}`, c.visionTimeout(), func(ctx context.Context, t *toolTask, b json.RawMessage) (ToolResult, error) {
 			var q struct{ Question string }
 			if json.Unmarshal(b, &q) != nil || q.Question == "" {
 				return ToolResult{}, fmt.Errorf("缺少 question")
@@ -255,7 +255,9 @@ func (a *Agent) prepareTask(ctx context.Context, m Incoming, p Preset) (context.
 			},
 		})
 		started := time.Now()
-		text, hit, err := cachedVisionComplete(ctx, a.Store, a.Model, vp, c.VisionPrompt, question, t.images)
+		visionCtx, cancel := context.WithTimeout(ctx, c.visionTimeout())
+		text, hit, err := cachedVisionComplete(visionCtx, a.Store, a.Model, vp, c.VisionPrompt, question, t.images)
+		cancel()
 		elapsed := time.Since(started)
 		if err != nil {
 			a.emitLog(LogEvent{

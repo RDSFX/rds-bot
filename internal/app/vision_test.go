@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func makeTestGIFBytes(size int) []byte {
@@ -205,5 +206,63 @@ func TestVisionTriggerLogs(t *testing.T) {
 	}
 	if sEvents[0].Meta["mimes"] != "image/gif" {
 		t.Fatalf("unexpected social trigger meta: %+v", sEvents[0])
+	}
+}
+
+func TestVisionSecondsIndependentTimeout(t *testing.T) {
+	// Default fallback is 90s when VisionSeconds is unset.
+	var empty Config
+	if got := empty.visionTimeout(); got != 90*time.Second {
+		t.Fatalf("default visionTimeout = %v, want 90s", got)
+	}
+
+	cfg := Config{
+		ChatProviders:  map[string]ProviderConfig{"p": {BaseURL: "https://example.com"}},
+		Default:        DefaultChannels{Vision: DefaultImage{Provider: "p", Model: "v-model"}},
+		NoVisionModels: []NoVisionModel{{Provider: "p", Model: "text-only"}},
+	}
+	cfg.Limits.RequestSeconds = 1
+	cfg.Limits.VisionSeconds = 2
+
+	// Verify understand_image tool registration uses vision_seconds.
+	reg := NewRegistry()
+	if err := RegisterConfiguredTools(reg, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if tool, ok := reg.tools["understand_image"]; !ok || tool.Timeout != 2*time.Second {
+		t.Fatalf("understand_image timeout = %v, want 2s", tool.Timeout)
+	}
+
+	// Verify runVision enforces vision_seconds (1s) independently of parent context.
+	cfg.Limits.VisionSeconds = 1
+	var deadlineRemaining time.Duration
+	model := fakeModel{fn: func(ctx context.Context, _ Preset, _ []Message) (Message, error) {
+		dl, ok := ctx.Deadline()
+		if !ok {
+			t.Error("expected vision context to have a deadline")
+		} else {
+			deadlineRemaining = time.Until(dl)
+		}
+		return Message{Role: "assistant", Content: "ok"}, nil
+	}}
+	gifURI := "data:image/gif;base64," + base64.StdEncoding.EncodeToString(makeTestGIFBytes(48))
+	agent := &Agent{Config: cfg, Model: model}
+	if _, _, err := agent.prepareTask(t.Context(), Incoming{
+		SelfID: "bot", Kind: "group", ChatID: "g1", Text: "hi", Images: []string{gifURI},
+	}, Preset{Provider: "p", Model: "text-only"}); err != nil {
+		t.Fatalf("prepareTask failed: %v", err)
+	}
+	if deadlineRemaining <= 0 || deadlineRemaining > 1500*time.Millisecond {
+		t.Fatalf("unexpected task vision deadline remaining: %v", deadlineRemaining)
+	}
+
+	// Verify social vision enforces vision_seconds independently of social request_seconds.
+	deadlineRemaining = 0
+	bot := NewBot(cfg, nil, nil, &Agent{Config: cfg, Model: model}, nil)
+	room := &socialRoom{key: "bot:group:g1", lines: []socialLine{{id: "m1", Text: "[图片]", New: true, images: []string{gifURI}}}}
+	batch := socialBatch{Lines: append([]socialLine(nil), room.lines...)}
+	bot.enrichSocialImages(t.Context(), room, Preset{Provider: "p", Model: "text-only"}, &batch)
+	if deadlineRemaining <= 0 || deadlineRemaining > 1500*time.Millisecond {
+		t.Fatalf("unexpected social vision deadline remaining: %v", deadlineRemaining)
 	}
 }

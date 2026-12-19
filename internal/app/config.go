@@ -112,14 +112,15 @@ type Config struct {
 		Admins  []string `json:"admins"`
 	} `json:"access"`
 	Limits struct {
-		Concurrency    int `json:"concurrency"`
-		Queue          int `json:"queue_per_session"`
-		Pending        int `json:"pending"`
-		Sessions       int `json:"sessions"`
-		TurnSeconds    int `json:"turn_seconds"`
-		RequestSeconds int `json:"request_seconds"`
-		Steps          int `json:"steps"`
-		InputBytes     int `json:"input_bytes"`
+		Concurrency     int `json:"concurrency"`
+		Queue           int `json:"queue_per_session"`
+		Pending         int `json:"pending"`
+		Sessions        int `json:"sessions"`
+		TurnSeconds     int `json:"turn_seconds"`
+		RequestSeconds  int `json:"request_seconds"`
+		VisionSeconds   int `json:"vision_seconds"`
+		Steps           int `json:"steps"`
+		InputBytes      int `json:"input_bytes"`
 		ToolBytes       int `json:"tool_bytes"`
 		ContextBytes    int `json:"context_bytes"`
 		ReplyChunkChars int `json:"reply_chunk_chars"`
@@ -348,7 +349,7 @@ func LoadConfig(directory string) (Config, error) {
 	defaults := []struct {
 		value    *int
 		fallback int
-	}{{&c.Limits.Concurrency, 4}, {&c.Limits.Queue, 8}, {&c.Limits.Pending, 128}, {&c.Limits.Sessions, 64}, {&c.Limits.TurnSeconds, 180}, {&c.Limits.RequestSeconds, 60}, {&c.Limits.Steps, 8}, {&c.Limits.InputBytes, 16000}, {&c.Limits.ToolBytes, 16000}, {&c.Limits.ContextBytes, 128 * 1024}, {&c.Limits.ReplyChunkChars, 500}}
+	}{{&c.Limits.Concurrency, 4}, {&c.Limits.Queue, 8}, {&c.Limits.Pending, 128}, {&c.Limits.Sessions, 64}, {&c.Limits.TurnSeconds, 180}, {&c.Limits.RequestSeconds, 60}, {&c.Limits.VisionSeconds, 90}, {&c.Limits.Steps, 8}, {&c.Limits.InputBytes, 16000}, {&c.Limits.ToolBytes, 16000}, {&c.Limits.ContextBytes, 128 * 1024}, {&c.Limits.ReplyChunkChars, 500}}
 	for _, d := range defaults {
 		if *d.value == 0 {
 			*d.value = d.fallback
@@ -573,6 +574,13 @@ func chooseDefaultModel(models map[string]ModelInfo, provider ...string) string 
 		return ""
 	}
 	return ids[0]
+}
+
+func (c Config) visionTimeout() time.Duration {
+	if c.Limits.VisionSeconds > 0 {
+		return time.Duration(c.Limits.VisionSeconds) * time.Second
+	}
+	return 90 * time.Second
 }
 
 func (c Config) UsesImageInterpreter(p Preset) bool {

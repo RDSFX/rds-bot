@@ -198,13 +198,18 @@ func (b *Bot) socialWorker(r *socialRoom) {
 			continue
 		}
 		started := time.Now()
-		call, stop := context.WithTimeout(ctx, time.Duration(v.Timeout)*time.Second)
 		b.mu.Lock()
 		stale := r.revision != version || time.Since(batch.Lines[len(batch.Lines)-1].at) >= time.Duration(v.Seconds)*time.Second
 		b.mu.Unlock()
+		if !stale && ctx.Err() == nil {
+			b.enrichSocialImages(ctx, r, p, &batch)
+			b.mu.Lock()
+			stale = r.revision != version || time.Since(batch.Lines[len(batch.Lines)-1].at) >= time.Duration(v.Seconds)*time.Second
+			b.mu.Unlock()
+		}
+		call, stop := context.WithTimeout(ctx, time.Duration(v.Timeout)*time.Second)
 		d, status := socialDecision{}, "superseded"
 		if !stale && call.Err() == nil {
-			b.enrichSocialImages(call, r, p, &batch)
 			var hooks socialHooks
 			var httpClient *http.Client
 			if b.agent != nil {
@@ -476,7 +481,9 @@ func (b *Bot) enrichSocialImages(ctx context.Context, r *socialRoom, p Preset, b
 		})
 		const socialVisionPrompt = "请用1~2句简短中文描述图片内容（优先点出具体角色/IP/表情包名称、人物、地点或事件梗，以及画面文字与笑点；不确定身份时描述关键外观特征），不超过80字。"
 		started := time.Now()
-		desc, hit, err := cachedVisionComplete(ctx, b.store, b.agent.Model, vp, "", socialVisionPrompt, resolved)
+		visionCtx, cancel := context.WithTimeout(ctx, b.configSnapshot().visionTimeout())
+		desc, hit, err := cachedVisionComplete(visionCtx, b.store, b.agent.Model, vp, "", socialVisionPrompt, resolved)
+		cancel()
 		elapsed := time.Since(started)
 		if err != nil {
 			b.logger.Warn("社交识图模型失败", "session", r.key, "error", err)
