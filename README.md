@@ -56,7 +56,7 @@ go run ./cmd/bot -config .config
 旁听指定群聊的普通消息并在合适时机主动接话；明确的 `@Bot` 或引用 Bot 消息仍由任务型 Agent 处理，私聊不旁听。字段与当前默认值见[配置说明](docs/配置说明.md#6-interactionconfigjson)，完整判断流程见[事件树](docs/事件树.md#e10)。
 
 - **试运行**：在 `.config/.interaction/config.json` 中设置 `"enabled": true`、`groups`（需同时在 `access.json` 名单内）与 `"shadow_mode": true`，通过 `-check` 后启动；确认决策效果后再将 `shadow_mode` 改为 `false`。
-- **梗库与工具**：推理时保持 `system` 静态不变，仅在 `user` 中按需附带命中的 `memes.json` 条目；内置 `submit_decision` 与 `moegirl_search`（配置 `web_provider` 时额外挂载 `web_search`，存在 `memes.json` 时挂载 `save_meme`），并支持每日 03:00 离线复盘更新梗库。
+- **梗库与工具**：推理时保持 `system` 静态不变，仅在 `user` 中按需附带命中的 `memes.json` 条目；内置 `submit_decision` 与 `moegirl_search`（配置 `web_provider` 时额外挂载 `web_search`，存在 `memes.json` 时挂载 `save_meme`），并在存在 `02_nightly_review_prompt.md` 与 `memes.json` 时于进程启动阶段开启单个每日 03:00 离线复盘后台协程更新梗库。
 
 ---
 
@@ -94,9 +94,9 @@ go run ./cmd/bot -config .config
 | `run_command` | 执行技能脚本（`allow_shell: true` 时也可通过 `command` 执行通用 Shell 命令） |
 
 - **`web_provider`**：引用 `.provider/.chat/` 下的官方 DeepSeek 渠道（如 `o_deepseek`），供 `web_search`、`web_fetch` 与 `transcribe_audio` 共用地址与密钥轮询（单次超时 30 秒，留空关闭）。
-- **语音与图片**：OneBot 语音经 `get_record` 转 WAV（支持 WAV/Ogg，上限 8 MiB）后调用 `POST /tools/asr` 转写；图片最多 4 张、单张上限 5 MiB，按 `no_vision_models.json` 与 `vision` 配置决定直传或先解读（详见[事件树](docs/事件树.md#e06)）。
+- **语音与图片**：OneBot 语音经 `get_record` 转 WAV（支持 WAV/Ogg，上限 8 MiB）后调用 `POST /tools/asr` 转写；图片最多 4 张（常规图片单张上限 5 MiB，GIF 原样直传不转码、上限放宽至 20 MiB），按 `no_vision_models.json` 与 `vision` 配置决定直传或先解读，且触发识图/直传与结果均写入实时日志面板（详见[事件树](docs/事件树.md#e06)）。
 - **技能与环境**：[skills/](skills/) 存放标准流程 skill，[.config/.skills/](.config/.skills/) 存放 skill 依赖配置（通过 `RDS_SKILLS_CONFIG` 传入脚本）；运行优先使用 `skills/.venv`，未创建时回退至系统 `python`。
-- **回复格式**：普通模型回复在发送前自动清理 Markdown 并在超出阈值时分段/拆分发送（最大单段 2000 字符），数据库保存原文。
+- **回复格式**：普通模型回复在发送前自动清理 Markdown，并按 `limits.json` 的 `reply_chunk_chars`（默认 500 字符，段间间隔 300ms）分段发送，数据库保存原文。
 
 ---
 

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -17,6 +18,30 @@ var fallbackVisionCache = struct {
 	items map[string]string
 }{
 	items: make(map[string]string),
+}
+
+func describeImagesForLog(images []string) (string, int) {
+	mimes := make([]string, 0, len(images))
+	totalBytes := 0
+	for _, img := range images {
+		if strings.HasPrefix(img, "data:") {
+			header, raw, ok := strings.Cut(img, ",")
+			mime := strings.TrimPrefix(header, "data:")
+			if semi := strings.IndexByte(mime, ';'); semi >= 0 {
+				mime = mime[:semi]
+			}
+			if mime == "" {
+				mime = "data"
+			}
+			mimes = append(mimes, mime)
+			if ok {
+				totalBytes += base64.StdEncoding.DecodedLen(len(raw))
+			}
+		} else {
+			mimes = append(mimes, "url")
+		}
+	}
+	return strings.Join(mimes, ","), totalBytes
 }
 
 func buildVisionCacheKey(vp Preset, sysPrompt, question string, images []string) string {

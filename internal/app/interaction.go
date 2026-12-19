@@ -235,7 +235,7 @@ func (b *Bot) socialWorker(r *socialRoom) {
 			if b.cfg.Tools.WebProvider != "" {
 				hooks.search = func(sctx context.Context, query string) (string, error) {
 					body, _ := json.Marshal(map[string]string{"query": query})
-					return b.cfg.toolRequest(sctx, "/tools/search", "application/json", bytes.NewReader(body))
+					return b.configSnapshot().toolRequest(sctx, "/tools/search", "application/json", bytes.NewReader(body))
 				}
 			}
 			if v.memesPath != "" {
@@ -411,19 +411,35 @@ func (b *Bot) enrichSocialImages(ctx context.Context, r *socialRoom, p Preset, b
 		return m.Images, nil
 	}
 
-	if !b.cfg.UsesImageInterpreter(p) {
+	if !b.configSnapshot().UsesImageInterpreter(p) {
 		for _, t := range targets {
 			resolved, err := resolve(t.images)
 			if err != nil {
 				b.logger.Warn("社交图片解析失败", "session", r.key, "error", err)
+				b.emitLog(LogEvent{Source: "social", Level: "warn", Session: r.key, Title: "社交图片解析失败", Detail: err.Error()})
 				continue
 			}
 			batch.batchImages = append(batch.batchImages, resolved...)
+		}
+		if len(batch.batchImages) > 0 {
+			mimes, totalBytes := describeImagesForLog(batch.batchImages)
+			b.emitLog(LogEvent{
+				Source:  "social",
+				Session: r.key,
+				Title:   "触发社交图片直传",
+				Meta: map[string]any{
+					"model":  p.Provider + "/" + p.Model,
+					"images": len(batch.batchImages),
+					"mimes":  mimes,
+					"bytes":  totalBytes,
+				},
+			})
 		}
 		return
 	}
 
 	if !b.cfg.Default.Vision.Enabled() {
+		b.emitLog(LogEvent{Source: "social", Level: "warn", Session: r.key, Title: "跳过社交识图（未配置 vision 渠道）", Meta: map[string]any{"images": total}})
 		return
 	}
 	vcfg, ok := b.cfg.ChatProviders[b.cfg.Default.Vision.Provider]
@@ -446,15 +462,55 @@ func (b *Bot) enrichSocialImages(ctx context.Context, r *socialRoom, p Preset, b
 			b.emitLog(LogEvent{Source: "social", Level: "warn", Session: r.key, Title: "社交识图解析失败", Detail: err.Error()})
 			continue
 		}
+		mimes, totalBytes := describeImagesForLog(resolved)
+		b.emitLog(LogEvent{
+			Source:  "social",
+			Session: r.key,
+			Title:   "触发社交识图",
+			Meta: map[string]any{
+				"model":  vp.Provider + "/" + vp.Model,
+				"images": len(resolved),
+				"mimes":  mimes,
+				"bytes":  totalBytes,
+			},
+		})
 		const socialVisionPrompt = "请用1~2句简短中文描述图片内容（优先点出具体角色/IP/表情包名称、人物、地点或事件梗，以及画面文字与笑点；不确定身份时描述关键外观特征），不超过80字。"
+		started := time.Now()
 		desc, hit, err := cachedVisionComplete(ctx, b.store, b.agent.Model, vp, "", socialVisionPrompt, resolved)
+		elapsed := time.Since(started)
 		if err != nil {
 			b.logger.Warn("社交识图模型失败", "session", r.key, "error", err)
-			b.emitLog(LogEvent{Source: "social", Level: "warn", Session: r.key, Title: "社交识图失败", Detail: err.Error(), Meta: map[string]any{"model": vp.Provider + "/" + vp.Model}})
+			b.emitLog(LogEvent{
+				Source:  "social",
+				Level:   "warn",
+				Session: r.key,
+				Title:   "社交识图失败",
+				Detail:  err.Error(),
+				Meta: map[string]any{
+					"model":      vp.Provider + "/" + vp.Model,
+					"images":     len(resolved),
+					"mimes":      mimes,
+					"bytes":      totalBytes,
+					"elapsed_ms": elapsed.Milliseconds(),
+				},
+			})
 			continue
 		}
 		desc = clip(desc, 300)
-		b.emitLog(LogEvent{Source: "social", Session: r.key, Title: "社交识图", Detail: desc, Meta: map[string]any{"model": vp.Provider + "/" + vp.Model, "cache_hit": hit}})
+		b.emitLog(LogEvent{
+			Source:  "social",
+			Session: r.key,
+			Title:   "社交识图",
+			Detail:  desc,
+			Meta: map[string]any{
+				"model":      vp.Provider + "/" + vp.Model,
+				"images":     len(resolved),
+				"mimes":      mimes,
+				"bytes":      totalBytes,
+				"cache_hit":  hit,
+				"elapsed_ms": elapsed.Milliseconds(),
+			},
+		})
 
 		lineID := batch.Lines[t.idx].id
 		updatedText := strings.Replace(batch.Lines[t.idx].Text, " [图片]", " [图片内容: "+desc+"]", 1)

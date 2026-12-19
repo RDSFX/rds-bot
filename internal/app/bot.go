@@ -69,6 +69,12 @@ func (b *Bot) emitLog(ev LogEvent) {
 		b.Logs.Emit(ev)
 	}
 }
+func (b *Bot) configSnapshot() Config {
+	b.mu.Lock()
+	cfg := b.cfg
+	b.mu.Unlock()
+	return cfg
+}
 func (b *Bot) Start(parent context.Context) {
 	b.ctx, b.cancel = context.WithCancel(parent)
 	b.social = make(map[string]*socialRoom)
@@ -156,11 +162,7 @@ func (b *Bot) Receive(m Incoming) error {
 		}
 		s = &session{key: m.Key(), generation: generation, preset: preset, queue: make(chan job, b.cfg.Limits.Queue)}
 		b.sessions[m.Key()] = s
-		if b.cfg.Interaction.Enabled && b.cfg.Interaction.reviewPromptPath != "" && b.cfg.Interaction.memesPath != "" {
 		b.workers.Add(1)
-		go b.runNightlyReviewLoop()
-	}
-	b.workers.Add(1)
 		go b.runSession(s)
 	}
 	j := job{incoming: m, taskID: id, generation: s.generation, epoch: s.epoch}
@@ -310,7 +312,7 @@ func (b *Bot) prepareQuote(ctx context.Context, m Incoming, quote *QuotedMessage
 			if err != nil {
 				return m, &UserError{Message: "无法读取引用语音，请重新发送", Cause: err}
 			}
-			transcript, err := b.cfg.transcribe(ctx, src)
+			transcript, err := b.configSnapshot().transcribe(ctx, src)
 			if err != nil {
 				return m, &UserError{Message: "引用语音转写失败，请改发文字", Cause: err}
 			}
@@ -676,7 +678,8 @@ func (b *Bot) applyControl(s *session, j *job, reset bool) error {
 
 func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg string) (string, bool, error) {
 	if arg == "refresh" {
-		names, err := b.cfg.ProviderNames()
+		cfg := b.configSnapshot()
+		names, err := cfg.ProviderNames()
 		if err != nil {
 			return "", false, err
 		}
@@ -684,13 +687,13 @@ func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg stri
 		var failures []string
 		for _, name := range names {
 			refreshCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			_, refreshErr := b.cfg.RefreshProvider(refreshCtx, name, b.agent.HTTP)
+			_, refreshErr := cfg.RefreshProvider(refreshCtx, name, b.agent.HTTP)
 			cancel()
 			if refreshErr != nil {
 				failures = append(failures, name+": "+refreshErr.Error())
 				continue
 			}
-			models, presets, loadErr := b.cfg.LoadCachedProvider(name)
+			models, presets, loadErr := cfg.LoadCachedProvider(name)
 			if loadErr != nil {
 				failures = append(failures, name+": "+loadErr.Error())
 				continue

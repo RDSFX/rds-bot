@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -93,7 +92,7 @@ func (o *OneBot) connect(ctx context.Context) (bool, error) {
 		}
 		return false, err
 	}
-	conn.SetReadLimit(16 * 1024 * 1024)
+	conn.SetReadLimit(32 * 1024 * 1024)
 	disconnected := make(chan struct{})
 	o.mu.Lock()
 	o.conn = conn
@@ -436,36 +435,43 @@ func readLocalImage(path string) (string, error) {
 		return "", fmt.Errorf("读取 Napcat 图片文件: %w", err)
 	}
 	defer file.Close()
-	const limit = 5 * 1024 * 1024
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	data, mime, err := readImageBytes(file)
 	if err != nil {
 		return "", fmt.Errorf("读取 Napcat 图片文件: %w", err)
-	}
-	if len(data) == 0 || len(data) > limit {
-		return "", fmt.Errorf("图片为空或超过 5 MiB")
-	}
-	mime := http.DetectContentType(data)
-	if !strings.HasPrefix(mime, "image/") {
-		return "", fmt.Errorf("Napcat 文件不是有效图片")
 	}
 	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
 func imageDataURI(encoded string) (string, error) {
-	const limit = 5 * 1024 * 1024
-	if len(encoded) > base64.StdEncoding.EncodedLen(limit) {
-		return "", fmt.Errorf("图片超过 5 MiB")
+	if encoded == "" {
+		return "", fmt.Errorf("图片为空")
+	}
+	if len(encoded) > base64.StdEncoding.EncodedLen(maxGIFImageBytes) {
+		return "", fmt.Errorf("图片超过 20 MiB")
+	}
+	if len(encoded) > base64.StdEncoding.EncodedLen(maxImageBytes) {
+		if len(encoded) < 8 {
+			return "", fmt.Errorf("图片超过 5 MiB")
+		}
+		head, err := base64.StdEncoding.DecodeString(encoded[:8])
+		if err != nil || http.DetectContentType(head) != "image/gif" {
+			return "", fmt.Errorf("图片超过 5 MiB")
+		}
 	}
 	data, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return "", fmt.Errorf("图片 Base64 无效: %w", err)
 	}
-	if len(data) == 0 || len(data) > limit {
-		return "", fmt.Errorf("图片为空或超过 5 MiB")
+	if len(data) == 0 {
+		return "", fmt.Errorf("图片为空")
 	}
 	mime := http.DetectContentType(data)
 	if !strings.HasPrefix(mime, "image/") {
 		return "", fmt.Errorf("数据不是图片")
+	}
+	limit, label := imageByteLimit(mime)
+	if len(data) > limit {
+		return "", fmt.Errorf("图片超过 %s", label)
 	}
 	return "data:" + mime + ";base64," + encoded, nil
 }

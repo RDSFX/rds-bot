@@ -17,6 +17,7 @@ import (
 
 type taskKey struct{}
 type toolTask struct {
+	id     int64
 	images []string
 	audio  string
 	dir    string
@@ -228,7 +229,7 @@ func (a *Agent) prepareTask(ctx context.Context, m Incoming, p Preset) (context.
 		t = &toolTask{}
 	}
 	t.images = m.Images
-	t.vision = func(ctx context.Context, question string) (string, error) {
+	runVision := func(ctx context.Context, trigger, question string) (string, error) {
 		if len(t.images) == 0 {
 			return "", fmt.Errorf("本轮没有图片")
 		}
@@ -237,8 +238,64 @@ func (a *Agent) prepareTask(ctx context.Context, m Incoming, p Preset) (context.
 			return "", fmt.Errorf("未配置图片解读渠道")
 		}
 		vp := presetFor(v, ModelInfo{Provider: c.Default.Vision.Provider, Name: c.Default.Vision.Model, ID: stableModelID(c.Default.Vision.Provider, c.Default.Vision.Model)})
-		text, _, err := cachedVisionComplete(ctx, a.Store, a.Model, vp, c.VisionPrompt, question, t.images)
-		return text, err
+		mimes, totalBytes := describeImagesForLog(t.images)
+		triggerTitle := "触发识图（" + trigger + "）"
+		a.emitLog(LogEvent{
+			Source:  "task",
+			Session: m.Key(),
+			TaskID:  t.id,
+			Title:   triggerTitle,
+			Detail:  clip(question, 300),
+			Meta: map[string]any{
+				"trigger": trigger,
+				"model":   vp.Provider + "/" + vp.Model,
+				"images":  len(t.images),
+				"mimes":   mimes,
+				"bytes":   totalBytes,
+			},
+		})
+		started := time.Now()
+		text, hit, err := cachedVisionComplete(ctx, a.Store, a.Model, vp, c.VisionPrompt, question, t.images)
+		elapsed := time.Since(started)
+		if err != nil {
+			a.emitLog(LogEvent{
+				Source:  "task",
+				Level:   "error",
+				Session: m.Key(),
+				TaskID:  t.id,
+				Title:   "识图失败",
+				Detail:  err.Error(),
+				Meta: map[string]any{
+					"trigger":    trigger,
+					"model":      vp.Provider + "/" + vp.Model,
+					"images":     len(t.images),
+					"mimes":      mimes,
+					"bytes":      totalBytes,
+					"elapsed_ms": elapsed.Milliseconds(),
+				},
+			})
+			return "", err
+		}
+		a.emitLog(LogEvent{
+			Source:  "task",
+			Session: m.Key(),
+			TaskID:  t.id,
+			Title:   "识图完成",
+			Detail:  text,
+			Meta: map[string]any{
+				"trigger":    trigger,
+				"model":      vp.Provider + "/" + vp.Model,
+				"images":     len(t.images),
+				"mimes":      mimes,
+				"bytes":      totalBytes,
+				"cache_hit":  hit,
+				"elapsed_ms": elapsed.Milliseconds(),
+			},
+		})
+		return text, nil
+	}
+	t.vision = func(ctx context.Context, question string) (string, error) {
+		return runVision(ctx, "understand_image", question)
 	}
 	if m.Audio != "" {
 		transcript, err := c.transcribe(ctx, m.Audio)
@@ -256,12 +313,26 @@ func (a *Agent) prepareTask(ctx context.Context, m Incoming, p Preset) (context.
 		m.Images = nil
 	}
 	if len(m.Images) > 0 && c.UsesImageInterpreter(p) {
-		desc, err := t.vision(ctx, "请识别图片中的具体人物/角色/IP/地点/事件梗，完整提取画面文字，并结合用户问题提供高辨识度的视觉细节："+m.Text)
+		desc, err := runVision(ctx, "auto", "请识别图片中的具体人物/角色/IP/地点/事件梗，完整提取画面文字，并结合用户问题提供高辨识度的视觉细节："+m.Text)
 		if err != nil {
 			return ctx, m, &UserError{Message: "图片解读失败，请检查图片渠道或切换视觉模型", Cause: err}
 		}
 		m.Text += "\n[图片解读]\n" + desc
 		m.Images = nil
+	} else if len(m.Images) > 0 {
+		mimes, totalBytes := describeImagesForLog(m.Images)
+		a.emitLog(LogEvent{
+			Source:  "task",
+			Session: m.Key(),
+			TaskID:  t.id,
+			Title:   "触发图片直传",
+			Meta: map[string]any{
+				"model":  p.Provider + "/" + p.Model,
+				"images": len(m.Images),
+				"mimes":  mimes,
+				"bytes":  totalBytes,
+			},
+		})
 	}
 	return context.WithValue(ctx, taskKey{}, t), m, nil
 }

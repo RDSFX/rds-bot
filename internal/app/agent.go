@@ -111,13 +111,62 @@ func (a *Agent) emitLog(ev LogEvent) {
 	}
 }
 
+const (
+	maxImageBytes        = 5 * 1024 * 1024
+	maxGIFImageBytes     = 20 * 1024 * 1024
+	maxImageDataURIBytes = 7 * 1024 * 1024
+	maxGIFDataURIBytes   = 28 * 1024 * 1024
+)
+
+func imageByteLimit(mime string) (int, string) {
+	if mime == "image/gif" {
+		return maxGIFImageBytes, "20 MiB"
+	}
+	return maxImageBytes, "5 MiB"
+}
+
+func readImageBytes(r io.Reader) ([]byte, string, error) {
+	head := make([]byte, 512)
+	n, err := io.ReadFull(r, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, "", err
+	}
+	head = head[:n]
+	if len(head) == 0 {
+		return nil, "", fmt.Errorf("图片为空")
+	}
+	mime := http.DetectContentType(head)
+	if !strings.HasPrefix(mime, "image/") {
+		return nil, "", fmt.Errorf("附件不是有效图片")
+	}
+	limit, label := imageByteLimit(mime)
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return head, mime, nil
+	}
+	rest, readErr := io.ReadAll(io.LimitReader(r, int64(limit-len(head)+1)))
+	if readErr != nil {
+		return nil, "", readErr
+	}
+	if len(head)+len(rest) > limit {
+		return nil, "", fmt.Errorf("图片超过 %s", label)
+	}
+	data := make([]byte, len(head)+len(rest))
+	copy(data, head)
+	copy(data[len(head):], rest)
+	return data, mime, nil
+}
+
 func (a *Agent) prepareImages(ctx context.Context, m Incoming) (Incoming, error) {
 	if len(m.Images) > 4 {
 		return m, fmt.Errorf("每条消息最多支持 4 张图片")
 	}
 	for i, u := range m.Images {
 		if strings.HasPrefix(u, "data:image/") {
-			if len(u) > 7*1024*1024 {
+			limit := maxImageDataURIBytes
+			if strings.HasPrefix(u, "data:image/gif;") {
+				limit = maxGIFDataURIBytes
+			}
+			if len(u) > limit {
 				return m, fmt.Errorf("图片超过大小限制")
 			}
 			continue
@@ -125,7 +174,7 @@ func (a *Agent) prepareImages(ctx context.Context, m Incoming) (Incoming, error)
 		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
 			return m, fmt.Errorf("图片地址需要 HTTP 或 HTTPS")
 		}
-		imageCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		imageCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		req, err := http.NewRequestWithContext(imageCtx, http.MethodGet, u, nil)
 		if err != nil {
 			cancel()
@@ -136,18 +185,16 @@ func (a *Agent) prepareImages(ctx context.Context, m Incoming) (Incoming, error)
 			cancel()
 			return m, fmt.Errorf("下载图片: %w", err)
 		}
-		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 5*1024*1024+1))
+		if resp.StatusCode != 200 {
+			resp.Body.Close()
+			cancel()
+			return m, fmt.Errorf("图片下载失败 HTTP %d", resp.StatusCode)
+		}
+		b, mime, readErr := readImageBytes(resp.Body)
 		resp.Body.Close()
 		cancel()
 		if readErr != nil {
 			return m, readErr
-		}
-		if resp.StatusCode != 200 || len(b) == 0 || len(b) > 5*1024*1024 {
-			return m, fmt.Errorf("图片下载失败或超过 5 MiB")
-		}
-		mime := http.DetectContentType(b)
-		if !strings.HasPrefix(mime, "image/") {
-			return m, fmt.Errorf("附件不是有效图片")
 		}
 		m.Images[i] = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(b)
 	}
@@ -165,6 +212,11 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 	m, err = a.prepareImages(ctx, m)
 	if err != nil {
 		return "", nil, false, err
+	}
+	if t, _ := ctx.Value(taskKey{}).(*toolTask); t != nil {
+		t.id = id
+	} else {
+		ctx = context.WithValue(ctx, taskKey{}, &toolTask{id: id})
 	}
 	ctx, m, err = a.prepareTask(ctx, m, p)
 	if err != nil {
