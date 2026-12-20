@@ -18,7 +18,144 @@ import (
 	"unicode/utf8"
 )
 
-type skill struct{ description, body, script string }
+type skill struct {
+	description string
+	body        string
+	script      string
+	dir         string
+	assets      []string
+}
+
+const (
+	maxSkillAssetFiles = 64
+	maxSkillAssetBytes = 20 * 1024 * 1024
+)
+
+func collectSkillAssets(skillDir string) ([]string, error) {
+	assetsDir := filepath.Join(skillDir, "assets")
+	info, err := os.Stat(assetsDir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, nil
+	}
+	var out []string
+	err = filepath.WalkDir(assetsDir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if len(out) >= maxSkillAssetFiles {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxSkillAssetBytes {
+			return nil
+		}
+		rel, err := filepath.Rel(skillDir, p)
+		if err != nil || !filepath.IsLocal(rel) {
+			return nil
+		}
+		out = append(out, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func discoverSkillScript(skillDir, name string) (string, error) {
+	known := map[string]string{
+		"amap-usage":           "pipeline.py",
+		"bili-video-reader":    "bili_reader.py",
+		"image-create-support": "pipeline.py",
+		"tea-master":           "tea_master.py",
+	}[name]
+	if known != "" {
+		script := filepath.Join(skillDir, "scripts", known)
+		if _, err := os.Stat(script); err != nil {
+			return "", err
+		}
+		return script, nil
+	}
+	scriptsDir := filepath.Join(skillDir, "scripts")
+	entries, err := os.ReadDir(scriptsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	var candidates []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		fn := entry.Name()
+		if strings.HasSuffix(strings.ToLower(fn), ".py") && !strings.HasPrefix(fn, "_") {
+			candidates = append(candidates, filepath.Join(scriptsDir, fn))
+		}
+	}
+	if len(candidates) == 1 {
+		return candidates[0], nil
+	}
+	return "", nil
+}
+
+func stageSkillAssets(c Config, t *toolTask, s skill) ([]string, error) {
+	if len(s.assets) == 0 {
+		return nil, nil
+	}
+	if err := t.workspace(c); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(t.dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	staged := make([]string, 0, len(s.assets))
+	for _, rel := range s.assets {
+		localRel := filepath.FromSlash(rel)
+		if !filepath.IsLocal(localRel) {
+			continue
+		}
+		src := filepath.Join(s.dir, localRel)
+		f, err := os.Open(src)
+		if err != nil {
+			return nil, err
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, maxSkillAssetBytes+1))
+		f.Close()
+		if readErr != nil || len(data) > maxSkillAssetBytes {
+			continue
+		}
+		if dir := filepath.Dir(localRel); dir != "." {
+			if err := root.MkdirAll(dir, 0700); err != nil {
+				return nil, err
+			}
+		}
+		if err := root.WriteFile(localRel, data, 0600); err != nil {
+			return nil, err
+		}
+		staged = append(staged, rel)
+	}
+	return staged, nil
+}
 
 func loadSkills(dir string) (map[string]skill, error) {
 	out := map[string]skill{}
@@ -61,14 +198,15 @@ func loadSkills(dir string) (map[string]skill, error) {
 		if desc == "" {
 			return nil, fmt.Errorf("%s 缺少 description", name)
 		}
-		script := map[string]string{"amap-usage": "pipeline.py", "bili-video-reader": "bili_reader.py", "image-create-support": "pipeline.py", "tea-master": "tea_master.py"}[name]
-		if script != "" {
-			script = filepath.Join(path, "scripts", script)
-			if _, err = os.Stat(script); err != nil {
-				return nil, err
-			}
+		script, err := discoverSkillScript(path, name)
+		if err != nil {
+			return nil, err
 		}
-		out[name] = skill{desc, body, script}
+		assets, err := collectSkillAssets(path)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = skill{description: desc, body: body, script: script, dir: path, assets: assets}
 	}
 	return out, nil
 }
@@ -88,7 +226,27 @@ func registerLocal(r *Registry, c Config) error {
 			if json.Unmarshal(b, &a) != nil || skills[a.Name].body == "" {
 				return ToolResult{}, fmt.Errorf("未知技能")
 			}
-			return textResult(skills[a.Name].body, nil)
+			s := skills[a.Name]
+			var note strings.Builder
+			note.WriteString("\n\n[技能运行说明]\n")
+			if s.script != "" {
+				fmt.Fprintf(&note, "- 可执行脚本入口：请使用 run_command（传 skill=%q 与 args）执行。\n", a.Name)
+			} else {
+				note.WriteString("- 无可执行脚本入口（请勿调用 run_command 的 skill 参数）。\n")
+			}
+			if len(s.assets) > 0 && c.Tools.HostTools {
+				staged, stageErr := stageSkillAssets(c, t, s)
+				if stageErr != nil {
+					return ToolResult{}, fmt.Errorf("准备技能资源失败: %w", stageErr)
+				}
+				if len(staged) > 0 {
+					note.WriteString("- 技能自带静态资源已就绪于当前任务目录，可直接调用 attach_file 发送给用户（无需搜索磁盘或执行 shell 命令）：\n")
+					for _, rel := range staged {
+						fmt.Fprintf(&note, "  - %s\n", rel)
+					}
+				}
+			}
+			return textResult(s.body+note.String(), nil)
 		})
 		if err != nil {
 			return err
@@ -97,16 +255,29 @@ func registerLocal(r *Registry, c Config) error {
 	if !c.Tools.HostTools {
 		return nil
 	}
-	for _, name := range []string{"list_dir", "read_file", "write_file", "run_command"} {
-		desc := map[string]string{"list_dir": "列出任务目录，根目录用 .", "read_file": "读取任务目录的 UTF-8 文本", "write_file": "写入任务目录的 UTF-8 文本，attach 为 true 时发送文件", "run_command": "运行技能，skill 填技能名，args 只填脚本名之后的参数。当前图片可用 input-1.png 等（先 list_dir）。可用 attach 指定任务目录内要发送的文件列表。"}[name]
+	for _, name := range []string{"list_dir", "read_file", "write_file", "attach_file", "run_command"} {
+		desc := map[string]string{
+			"list_dir":    "列出任务目录，根目录用 .",
+			"read_file":   "读取任务目录的 UTF-8 文本",
+			"write_file":  "写入任务目录的 UTF-8 文本，attach 为 true 时发送文件",
+			"attach_file": "将当前任务目录内已存在的图片或文件作为附件发送给用户（最多 8 个相对路径，例如 assets/liang_zi.png）。",
+			"run_command": "运行技能，skill 填技能名，args 只填脚本名之后的参数。当前图片可用 input-1.png 等（先 list_dir）。可用 attach 指定任务目录内要发送的文件列表。",
+		}[name]
 		schema := `{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}`
 		if name == "write_file" {
 			schema = `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"attach":{"type":"boolean"}},"required":["path","content"],"additionalProperties":false}`
 		}
+		if name == "attach_file" {
+			schema = `{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8}},"required":["paths"],"additionalProperties":false}`
+		}
 		if name == "run_command" {
 			properties := `"skill":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"attach":{"type":"array","items":{"type":"string"}}`
 			if c.Tools.AllowShell {
-				desc += " 或用 command 执行主机命令。"
+				if runtime.GOOS == "windows" {
+					desc += " 或用 command 执行 Windows PowerShell 命令（非 bash，请勿使用 ls -la、find /、/dev/null 等 Linux 语法；禁止全盘递归扫描）。"
+				} else {
+					desc += " 或用 command 执行主机 sh 命令。"
+				}
 				properties += `,"command":{"type":"string"}`
 			}
 			schema = `{"type":"object","properties":{` + properties + `},"additionalProperties":false}`
@@ -128,6 +299,19 @@ func registerLocal(r *Registry, c Config) error {
 			defer root.Close()
 			if name == "run_command" {
 				return runLocal(ctx, c, t, root, b, skills)
+			}
+			if name == "attach_file" {
+				var a struct {
+					Paths []string `json:"paths"`
+				}
+				if json.Unmarshal(b, &a) != nil || len(a.Paths) == 0 {
+					return ToolResult{}, fmt.Errorf("需要非空 paths 列表")
+				}
+				result := ToolResult{Content: "已添加附件：" + strings.Join(a.Paths, ", ")}
+				if err := attachFiles(&result, t.dir, root, a.Paths); err != nil {
+					return ToolResult{}, err
+				}
+				return result, nil
 			}
 			var a struct {
 				Path    string
@@ -251,6 +435,20 @@ func (w *boundedOutput) Write(p []byte) (int, error) {
 	}
 	return n, nil
 }
+func shellCommandTimeout(turnSeconds int) time.Duration {
+	if turnSeconds <= 0 {
+		return 45 * time.Second
+	}
+	d := time.Duration(turnSeconds/3) * time.Second
+	if d < 15*time.Second {
+		return 15 * time.Second
+	}
+	if d > 45*time.Second {
+		return 45 * time.Second
+	}
+	return d
+}
+
 func runLocal(ctx context.Context, c Config, t *toolTask, root *os.Root, b json.RawMessage, skills map[string]skill) (ToolResult, error) {
 	var a struct {
 		Skill, Command string
@@ -260,14 +458,20 @@ func runLocal(ctx context.Context, c Config, t *toolTask, root *os.Root, b json.
 		return ToolResult{}, err
 	}
 	var cmd *exec.Cmd
+	cmdCtx := ctx
+	var cancelShell context.CancelFunc
+	var shellTimeout time.Duration
 	if a.Command != "" {
 		if !c.Tools.AllowShell || a.Skill != "" {
 			return ToolResult{}, fmt.Errorf("不允许该命令")
 		}
+		shellTimeout = shellCommandTimeout(c.Limits.TurnSeconds)
+		cmdCtx, cancelShell = context.WithTimeout(ctx, shellTimeout)
+		defer cancelShell()
 		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; $PSDefaultParameterValues['*:Encoding']='utf8'; "+a.Command)
+			cmd = exec.CommandContext(cmdCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; $PSDefaultParameterValues['*:Encoding']='utf8'; "+a.Command)
 		} else {
-			cmd = exec.CommandContext(ctx, "sh", "-c", a.Command)
+			cmd = exec.CommandContext(cmdCtx, "sh", "-c", a.Command)
 		}
 	} else {
 		script := skills[a.Skill].script
@@ -283,7 +487,7 @@ func runLocal(ctx context.Context, c Config, t *toolTask, root *os.Root, b json.
 				return ToolResult{}, fmt.Errorf("技能参数请使用任务目录内的相对路径")
 			}
 		}
-		cmd = exec.CommandContext(ctx, skillPython(c.Tools.SkillsDir), append([]string{"-X", "utf8", "-B", script}, a.Args...)...)
+		cmd = exec.CommandContext(cmdCtx, skillPython(c.Tools.SkillsDir), append([]string{"-X", "utf8", "-B", script}, a.Args...)...)
 		cmd.Env = append(os.Environ(), "RDS_SKILLS_CONFIG="+filepath.Join(c.Directory, ".skills"))
 		if a.Skill == "image-create-support" {
 			if c.Tools.GenerationProvider == "" {
@@ -301,6 +505,9 @@ func runLocal(ctx context.Context, c Config, t *toolTask, root *os.Root, b json.
 	err := cmd.Run()
 	if ctx.Err() != nil {
 		return ToolResult{}, ctx.Err()
+	}
+	if cancelShell != nil && cmdCtx.Err() != nil {
+		return ToolResult{}, fmt.Errorf("Shell 命令超时（%s），请避免全盘扫描或耗时操作", shellTimeout)
 	}
 	output := strings.ToValidUTF8(stdout.buf.String(), "\uFFFD")
 	if err != nil {

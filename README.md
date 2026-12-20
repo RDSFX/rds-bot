@@ -95,9 +95,10 @@ go run ./cmd/bot -config .config
 | `web_fetch` | 传入 `url` 调用 `POST /tools/fetch` 读取网页正文 |
 | `transcribe_audio` | 转写任务目录内音频，或省略参数读取本轮已转写的 QQ 语音 |
 | `understand_image` | 传入 `question`，调用 `default.json` 的 `vision` 渠道与 `vision_prompt.md` 解读本轮图片 |
-| `read_skill` | 按 `name` 读取 `skills/` 下对应技能的 `SKILL.md` 说明 |
+| `read_skill` | 按 `name` 读取 `skills/` 下对应技能的 `SKILL.md` 说明，附带脚本入口提示并自动将技能 `assets/` 资源复制到当前任务目录 |
 | `list_dir` / `read_file` / `write_file` | 在本轮临时任务目录内读写文件（`write_file` 可设 `attach: true` 作为附件发送） |
-| `run_command` | 执行技能脚本（`allow_shell: true` 时也可通过 `command` 执行通用 Shell 命令） |
+| `attach_file` | 将当前任务目录内已存在的图片或文件（如技能 `assets/` 资源）作为附件发送（最多 8 个） |
+| `run_command` | 执行已登记或自动发现的单脚本 Python 技能（`allow_shell: true` 时也可通过 `command` 执行受独立 ≤45 秒超时保护的 PowerShell / sh 命令） |
 
 - **`web_provider`**：引用 `.provider/.chat/` 下的官方 DeepSeek 渠道（如 `o_deepseek`），供 `web_search`、`web_fetch` 与 `transcribe_audio` 共用地址与密钥轮询（单次超时 30 秒，留空关闭）。
 - **语音与图片**：OneBot 语音经 `get_record` 转 WAV（支持 WAV/Ogg，上限 8 MiB）后调用 `POST /tools/asr` 转写；图片最多 4 张（常规图片单张上限 5 MiB，GIF 原样直传不转码、上限放宽至 20 MiB），按 `no_vision_models.json` 与 `vision` 配置决定直传或先解读，独立识图超时由 `limits.json` 的 `vision_seconds`（默认 90 秒）统一控制，且触发识图/直传与结果均写入实时日志面板（详见[事件树](docs/事件树.md#e06)）。

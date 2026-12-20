@@ -474,3 +474,100 @@ func TestQuotedAndCurrentAudio(t *testing.T) {
 		t.Fatal(raw)
 	}
 }
+
+func TestSkillAssetsStagingAndAttachFile(t *testing.T) {
+	skillsRoot := t.TempDir()
+
+	// 1. Static-asset-only skill (like liangwenfeng-rheostat)
+	rheostatDir := filepath.Join(skillsRoot, "liangwenfeng-rheostat")
+	assetsDir := filepath.Join(rheostatDir, "assets")
+	if err := os.MkdirAll(assetsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	skillMD := "---\nname: liangwenfeng-rheostat\ndescription: 发送滑动变阻器梗图\n---\n\n发送 assets/liang_zi.png。\n"
+	if err := os.WriteFile(filepath.Join(rheostatDir, "SKILL.md"), []byte(skillMD), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pngData := makeTestPNGBytes(64)
+	if err := os.WriteFile(filepath.Join(assetsDir, "liang_zi.png"), pngData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetsDir, "liang_shen.png"), pngData, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Auto-discovered single-script skill
+	autoDir := filepath.Join(skillsRoot, "custom-tool")
+	if err := os.MkdirAll(filepath.Join(autoDir, "scripts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(autoDir, "SKILL.md"), []byte("---\nname: custom-tool\ndescription: 自定义脚本技能\n---\n\n脚本说明\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(autoDir, "scripts", "run.py"), []byte("print('ok')\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	c := testConfig()
+	c.DataDir = t.TempDir()
+	c.Tools.HostTools = true
+	c.Tools.AllowShell = false
+	c.Tools.SkillsDir = skillsRoot
+
+	r := NewRegistry()
+	if err := RegisterConfiguredTools(r, c); err != nil {
+		t.Fatal(err)
+	}
+	task := &toolTask{}
+	ctx := context.WithValue(t.Context(), taskKey{}, task)
+
+	// Reading static-asset skill stages assets into task workspace and documents attach_file usage.
+	res, err := invoke(ctx, r, "read_skill", `{"name":"liangwenfeng-rheostat"}`)
+	if err != nil {
+		t.Fatalf("read_skill failed: %v", err)
+	}
+	if !strings.Contains(res.Content, "无可执行脚本入口") || !strings.Contains(res.Content, "attach_file") || !strings.Contains(res.Content, "assets/liang_zi.png") || !strings.Contains(res.Content, "assets/liang_shen.png") {
+		t.Fatalf("unexpected read_skill content: %s", res.Content)
+	}
+
+	// attach_file attaches the staged image cleanly without needing shell commands.
+	attRes, err := invoke(ctx, r, "attach_file", `{"paths":["assets/liang_zi.png"]}`)
+	if err != nil {
+		t.Fatalf("attach_file failed: %v", err)
+	}
+	if len(attRes.Attachments) != 1 || attRes.Attachments[0].Type != "image" || attRes.Attachments[0].Name != "liang_zi.png" {
+		t.Fatalf("unexpected attachments: %+v", attRes.Attachments)
+	}
+	gotBytes, err := os.ReadFile(attRes.Attachments[0].URL)
+	if err != nil || !bytes.Equal(gotBytes, pngData) {
+		t.Fatalf("staged attachment mismatch: err=%v len=%d", err, len(gotBytes))
+	}
+
+	// Path traversal must be rejected.
+	if _, err := invoke(ctx, r, "attach_file", `{"paths":["../secret.png"]}`); err == nil {
+		t.Fatal("expected traversal path to be rejected")
+	}
+	if _, err := invoke(ctx, r, "attach_file", `{"paths":[]}`); err == nil {
+		t.Fatal("expected empty paths to be rejected")
+	}
+
+	// Auto-discovered script skill reports runnable script entrypoint.
+	res2, err := invoke(ctx, r, "read_skill", `{"name":"custom-tool"}`)
+	if err != nil {
+		t.Fatalf("read_skill custom-tool failed: %v", err)
+	}
+	if !strings.Contains(res2.Content, `skill="custom-tool"`) {
+		t.Fatalf("expected auto-discovered script note, got: %s", res2.Content)
+	}
+
+	// Verify shellCommandTimeout caps shell command independently of turn_seconds.
+	if got := shellCommandTimeout(180); got != 45*time.Second {
+		t.Fatalf("shellCommandTimeout(180) = %v, want 45s", got)
+	}
+	if got := shellCommandTimeout(60); got != 20*time.Second {
+		t.Fatalf("shellCommandTimeout(60) = %v, want 20s", got)
+	}
+	if got := shellCommandTimeout(30); got != 15*time.Second {
+		t.Fatalf("shellCommandTimeout(30) = %v, want 15s", got)
+	}
+}
