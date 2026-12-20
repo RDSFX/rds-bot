@@ -5,11 +5,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -186,6 +189,15 @@ func parseOneBot(event oneBotEvent) (Incoming, error) {
 				value, _ = part.Data["file"].(string)
 			}
 			message.Images = append(message.Images, value)
+		case "json", "share", "music", "xml", "mface":
+			if card := formatCardSegment(part); card != "" {
+				if text.Len() > 0 {
+					text.WriteByte('\n')
+				}
+				text.WriteString(card)
+			} else {
+				fmt.Fprintf(&text, "[附件类型 %s]", part.Type)
+			}
 		default:
 			fmt.Fprintf(&text, "[附件类型 %s]", part.Type)
 		}
@@ -334,6 +346,13 @@ func (o *OneBot) Quote(ctx context.Context, message Incoming) (QuotedMessage, er
 				return QuotedMessage{}, fmt.Errorf("引用图片缺少 file/url")
 			}
 			images = append(images, source)
+		case "json", "share", "music", "xml", "mface":
+			if card := formatCardSegment(part); card != "" {
+				if text.Len() > 0 {
+					text.WriteByte('\n')
+				}
+				text.WriteString(card)
+			}
 		}
 	}
 	userID := event.Sender.UserID.String()
@@ -482,4 +501,212 @@ func numericID(value string) any {
 		return value
 	}
 	return parsed
+}
+
+var (
+	xmlAttrBriefRe = regexp.MustCompile(`brief="([^"]+)"`)
+	xmlAttrURLRe   = regexp.MustCompile(`url="(https?://[^"]+)"`)
+	xmlTitleRe     = regexp.MustCompile(`(?s)<title[^>]*>(.*?)</title>`)
+	xmlSummaryRe   = regexp.MustCompile(`(?s)<summary[^>]*>(.*?)</summary>`)
+)
+
+func formatCardSegment(part segment) string {
+	switch part.Type {
+	case "json":
+		return formatJSONCard(part.Data["data"])
+	case "share":
+		return buildCardText("[链接分享]",
+			"",
+			stringField(part.Data, "title"),
+			stringField(part.Data, "content"),
+			"",
+			"",
+			collectHTTPURLs(stringField(part.Data, "url")),
+		)
+	case "music":
+		return buildCardText("[音乐分享]",
+			stringField(part.Data, "type"),
+			stringField(part.Data, "title"),
+			stringField(part.Data, "content"),
+			"",
+			"",
+			collectHTTPURLs(stringField(part.Data, "url"), stringField(part.Data, "audio")),
+		)
+	case "xml":
+		raw := stringField(part.Data, "data")
+		if raw == "" {
+			return ""
+		}
+		unescaped := html.UnescapeString(raw)
+		brief := firstSubmatch(xmlAttrBriefRe, unescaped)
+		title := firstSubmatch(xmlTitleRe, unescaped)
+		summary := firstSubmatch(xmlSummaryRe, unescaped)
+		link := firstSubmatch(xmlAttrURLRe, unescaped)
+		return buildCardText("[卡片分享]", "", title, summary, "", brief, collectHTTPURLs(link))
+	case "mface":
+		summary := strings.TrimSpace(stringField(part.Data, "summary"))
+		if summary == "" {
+			return ""
+		}
+		return "[表情 " + summary + "]"
+	default:
+		return ""
+	}
+}
+
+func formatJSONCard(raw any) string {
+	var root map[string]any
+	switch v := raw.(type) {
+	case map[string]any:
+		root = v
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return ""
+		}
+		if json.Unmarshal([]byte(s), &root) != nil {
+			unescaped := strings.TrimSpace(html.UnescapeString(s))
+			if json.Unmarshal([]byte(unescaped), &root) != nil {
+				return ""
+			}
+		}
+	default:
+		return ""
+	}
+	if len(root) == 0 {
+		return ""
+	}
+
+	prompt := stringField(root, "prompt")
+	topDesc := stringField(root, "desc")
+
+	var source, title, desc, author string
+	var urls []string
+	if meta, ok := root["meta"].(map[string]any); ok {
+		keys := make([]string, 0, len(meta))
+		for k := range meta {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			obj, ok := meta[k].(map[string]any)
+			if !ok {
+				continue
+			}
+			// QQ miniapp detail_1 often puts app name in title ("哔哩哔哩") and content title in desc.
+			if tag := firstNonEmpty(stringField(obj, "tag"), stringField(obj, "source")); tag != "" && source == "" {
+				source = tag
+			}
+			t := stringField(obj, "title")
+			d := firstNonEmpty(stringField(obj, "desc"), stringField(obj, "summary"), stringField(obj, "subTitle"))
+			if k == "detail_1" && source == "" && t != "" && d != "" {
+				source = t
+				if title == "" {
+					title = d
+				}
+			} else {
+				if title == "" && t != "" {
+					title = t
+				}
+				if desc == "" && d != "" && d != title {
+					desc = d
+				}
+			}
+			if author == "" {
+				if host, ok := obj["host"].(map[string]any); ok {
+					author = stringField(host, "nick")
+				}
+				if author == "" {
+					author = stringField(obj, "author")
+				}
+			}
+			urls = append(urls, collectHTTPURLs(
+				stringField(obj, "qqdocurl"),
+				stringField(obj, "jumpUrl"),
+				stringField(obj, "pcJumpUrl"),
+				stringField(obj, "contentJumpUrl"),
+				stringField(obj, "url"),
+				stringField(obj, "musicUrl"),
+			)...)
+		}
+	}
+	if desc == "" && topDesc != "" && topDesc != title && topDesc != source {
+		desc = topDesc
+	}
+	return buildCardText("[卡片分享]", source, title, desc, author, prompt, collectHTTPURLs(urls...))
+}
+
+func buildCardText(header, source, title, desc, author, prompt string, urls []string) string {
+	var lines []string
+	if source != "" {
+		lines = append(lines, "来源: "+source)
+	}
+	if title != "" {
+		lines = append(lines, "标题: "+title)
+	}
+	if desc != "" && desc != title {
+		lines = append(lines, "简介: "+desc)
+	}
+	if author != "" {
+		lines = append(lines, "作者: "+author)
+	}
+	if prompt != "" && !strings.Contains(title, prompt) && !strings.Contains(desc, prompt) && (title == "" || !strings.Contains(prompt, title)) {
+		lines = append(lines, "摘要: "+prompt)
+	}
+	for _, u := range urls {
+		lines = append(lines, "链接: "+u)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return clip(header+"\n"+strings.Join(lines, "\n"), 1500)
+}
+
+func stringField(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	s, ok := m[key].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func firstSubmatch(re *regexp.Regexp, s string) string {
+	m := re.FindStringSubmatch(s)
+	if len(m) < 2 {
+		return ""
+	}
+	return strings.TrimSpace(m[1])
+}
+
+func collectHTTPURLs(raw ...string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, s := range raw {
+		s = strings.TrimSpace(html.UnescapeString(s))
+		if s == "" || seen[s] {
+			continue
+		}
+		u, err := url.Parse(s)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+		if len(out) >= 3 {
+			break
+		}
+	}
+	return out
 }

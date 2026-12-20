@@ -1012,3 +1012,97 @@ func TestProviderDisplayModels(t *testing.T) {
 		}
 	}
 }
+
+func TestParseOneBotCardSegmentsAndQuote(t *testing.T) {
+	// 1. QQ mini-program (detail_1, e.g. Bilibili)
+	biliJSON := `{"app":"com.tencent.miniapp_01","prompt":"[QQ小程序]深度解析DeepSeek","meta":{"detail_1":{"title":"哔哩哔哩","desc":"深度解析DeepSeek新架构","qqdocurl":"https://b23.tv/BV1xx411c7mD?p=1&amp;t=10","host":{"nick":"测试UP主"}}}}`
+	rawSegs, _ := json.Marshal([]segment{{Type: "json", Data: map[string]any{"data": biliJSON}}})
+	msg, err := parseOneBot(oneBotEvent{PostType: "message", MessageType: "group", SelfID: 1, MessageID: 100, UserID: 2, GroupID: 3, Message: rawSegs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"[卡片分享]", "来源: 哔哩哔哩", "标题: 深度解析DeepSeek新架构", "作者: 测试UP主", "链接: https://b23.tv/BV1xx411c7mD?p=1&t=10"} {
+		if !strings.Contains(msg.Text, want) {
+			t.Fatalf("miniapp card missing %q in:\n%s", want, msg.Text)
+		}
+	}
+
+	// 2. HTML-escaped JSON card (news template, e.g. WeChat / Zhihu article)
+	escapedNews := `{&quot;app&quot;:&quot;com.tencent.structmsg&quot;,&quot;prompt&quot;:&quot;[分享]文章标题&quot;,&quot;meta&quot;:{&quot;news&quot;:{&quot;tag&quot;:&quot;知乎&quot;,&quot;title&quot;:&quot;如何看待RSI&quot;,&quot;desc&quot;:&quot;高赞回答摘要&quot;,&quot;jumpUrl&quot;:&quot;https://www.zhihu.com/question/123&quot;}}}`
+	rawNews, _ := json.Marshal([]segment{{Type: "json", Data: map[string]any{"data": escapedNews}}})
+	msg2, err := parseOneBot(oneBotEvent{PostType: "message", MessageType: "group", SelfID: 1, MessageID: 101, UserID: 2, GroupID: 3, Message: rawNews})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"来源: 知乎", "标题: 如何看待RSI", "简介: 高赞回答摘要", "链接: https://www.zhihu.com/question/123"} {
+		if !strings.Contains(msg2.Text, want) {
+			t.Fatalf("escaped news card missing %q in:\n%s", want, msg2.Text)
+		}
+	}
+
+	// 3. share, music, xml, mface, and invalid json fallback
+	mixedSegs, _ := json.Marshal([]segment{
+		{Type: "share", Data: map[string]any{"title": "示例网页", "content": "网页简介", "url": "https://example.com/a"}},
+		{Type: "music", Data: map[string]any{"type": "163", "title": "夜曲", "content": "周杰伦", "url": "https://music.163.com/song?id=1"}},
+		{Type: "xml", Data: map[string]any{"data": `<msg brief="[分享]旧卡片" url="https://example.com/xml"><item><title>XML标题</title><summary>XML摘要</summary></item></msg>`}},
+		{Type: "mface", Data: map[string]any{"summary": "[偷笑]"}},
+		{Type: "json", Data: map[string]any{"data": "not-json"}},
+	})
+	msg3, err := parseOneBot(oneBotEvent{PostType: "message", MessageType: "private", SelfID: 1, MessageID: 102, UserID: 2, Message: mixedSegs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"[链接分享]", "示例网页", "https://example.com/a", "[音乐分享]", "夜曲", "XML标题", "https://example.com/xml", "[表情 [偷笑]]", "[附件类型 json]"} {
+		if !strings.Contains(msg3.Text, want) {
+			t.Fatalf("mixed segments missing %q in:\n%s", want, msg3.Text)
+		}
+	}
+
+	// 4. OneBot.Quote also parses quoted json mini-program card
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var req struct {
+			Action string `json:"action"`
+			Echo   string `json:"echo"`
+		}
+		if err := conn.ReadJSON(&req); err != nil {
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"status":  "ok",
+			"retcode": 0,
+			"echo":    req.Echo,
+			"data": map[string]any{
+				"group_id":     3,
+				"message_type": "group",
+				"user_id":      99,
+				"sender":       map[string]any{"user_id": 99, "nickname": "群友A"},
+				"message":      []segment{{Type: "json", Data: map[string]any{"data": biliJSON}}},
+			},
+		})
+		time.Sleep(100 * time.Millisecond)
+	}))
+	defer srv.Close()
+
+	ob := NewOneBot("ws"+strings.TrimPrefix(srv.URL, "http"), "")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = ob.Start(ctx) }()
+	waitFor(t, func() bool {
+		ob.mu.Lock()
+		defer ob.mu.Unlock()
+		return ob.conn != nil
+	})
+	q, err := ob.Quote(ctx, Incoming{SelfID: "1", Kind: "group", ChatID: "3", ReplyID: "100"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(q.Text, "来源: 哔哩哔哩") || !strings.Contains(q.Text, "深度解析DeepSeek新架构") || !strings.Contains(q.Text, "https://b23.tv/BV1xx411c7mD?p=1&t=10") {
+		t.Fatalf("quoted card text incomplete:\n%s", q.Text)
+	}
+}
