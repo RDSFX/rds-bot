@@ -97,12 +97,17 @@ func TestSocialKitMemesAndMerge(t *testing.T) {
 
 func TestSocialImageEnrichment(t *testing.T) {
 	cfg := Config{
+		VisionPrompt:   "自定义识图提示词",
 		ChatProviders:  map[string]ProviderConfig{"vp": {BaseURL: "https://example.invalid"}},
 		NoVisionModels: []NoVisionModel{{Provider: "chat", Model: "text-only"}},
 		Default:        DefaultChannels{Vision: DefaultImage{Provider: "vp", Model: "vision-model"}},
 	}
+	var gotVisionSys string
 	model := fakeModel{fn: func(_ context.Context, p Preset, msgs []Message) (Message, error) {
 		if p.Model == "vision-model" {
+			if len(msgs) > 0 && msgs[0].Role == "system" {
+				gotVisionSys = textContent(msgs[0].Content)
+			}
 			return Message{Role: "assistant", Content: "一只猫在敲键盘"}, nil
 		}
 		return Message{Role: "assistant", Content: `{"action":"silent"}`}, nil
@@ -111,11 +116,13 @@ func TestSocialImageEnrichment(t *testing.T) {
 		cfg:   cfg,
 		agent: &Agent{Config: cfg, Model: model},
 	}
-	room := &socialRoom{key: "bot:group:1", lines: []socialLine{{id: "m1"}}}
-	batch := socialBatch{Lines: []socialLine{{Number: 1, id: "m1", New: true, Text: "看这个 [图片]", images: []string{"data:image/png;base64,AA=="}}}}
-	b.enrichSocialImages(t.Context(), room, Preset{Provider: "chat", Model: "text-only"}, &batch)
-	if !strings.Contains(batch.Lines[0].Text, "[图片内容: 一只猫在敲键盘]") {
-		t.Fatalf("expected image description in text, got %q", batch.Lines[0].Text)
+	inc := Incoming{SelfID: "bot", Kind: "group", ChatID: "1", ID: "m1", Text: "看这个", Images: []string{"data:image/png;base64,AA=="}}
+	out, direct, keepImg := b.prepareSocialImages(t.Context(), cfg, "bot:group:1", Preset{Provider: "chat", Model: "text-only"}, inc)
+	if !strings.Contains(out.Text, "[图片解读]\n一只猫在敲键盘") || len(direct) != 0 || keepImg {
+		t.Fatalf("expected image description in text, got text=%q direct=%d keepImg=%v", out.Text, len(direct), keepImg)
+	}
+	if gotVisionSys != "自定义识图提示词" {
+		t.Fatalf("expected vision_prompt.md to be sent as system prompt, got %q", gotVisionSys)
 	}
 
 	var sawImagePart bool
@@ -125,8 +132,12 @@ func TestSocialImageEnrichment(t *testing.T) {
 		}
 		return Message{Role: "assistant", Content: `{"action":"silent"}`}, nil
 	}}
-	batch2 := socialBatch{Lines: []socialLine{{Number: 1, id: "m2", New: true, Text: " [图片]", images: []string{"data:image/png;base64,AA=="}}}}
-	b.enrichSocialImages(t.Context(), room, Preset{Provider: "chat", Model: "omni"}, &batch2)
+	inc2 := Incoming{SelfID: "bot", Kind: "group", ChatID: "1", ID: "m2", Text: "看看", Images: []string{"data:image/png;base64,AA=="}}
+	_, direct2, keepImg2 := b.prepareSocialImages(t.Context(), cfg, "bot:group:1", Preset{Provider: "chat", Model: "omni"}, inc2)
+	if len(direct2) != 1 || !keepImg2 {
+		t.Fatalf("expected direct image pass, got len=%d keepImg=%v", len(direct2), keepImg2)
+	}
+	batch2 := socialBatch{Lines: []socialLine{{Number: 1, id: "m2", New: true, Text: "看看"}}, batchImages: direct2}
 	_, status := (InteractionConfig{Budget: 8192, MaxChars: 80}).decide(t.Context(), directModel, Preset{Provider: "chat", Model: "omni"}, batch2)
 	if status != "ok" || !sawImagePart {
 		t.Fatalf("expected direct vision part, status=%s sawImagePart=%v", status, sawImagePart)

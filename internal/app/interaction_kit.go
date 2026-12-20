@@ -164,8 +164,10 @@ func batchHasSearchableText(batch socialBatch) bool {
 		if !l.New || l.Self {
 			continue
 		}
-		s := strings.ReplaceAll(l.Text, "[图片]", "")
-		s = strings.ReplaceAll(s, "[语音]", "")
+		s := l.Text
+		for _, tag := range []string{"[图片]", "[历史图片]", "[语音]", "[引用语音]"} {
+			s = strings.ReplaceAll(s, tag, "")
+		}
 		if strings.TrimSpace(s) != "" {
 			return true
 		}

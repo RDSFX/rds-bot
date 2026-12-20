@@ -25,32 +25,34 @@ type Bot struct {
 	cancel          context.CancelFunc
 	mu              sync.Mutex
 	sessions        map[string]*session
-	social          map[string]*socialRoom
 	dailySocialLogs map[string][]string
 	socialSlots     chan struct{}
-	semaphore   chan struct{}
-	pending     int
-	stopped     bool
-	workers     sync.WaitGroup
-	notices     chan job
+	semaphore       chan struct{}
+	pending         int
+	stopped         bool
+	workers         sync.WaitGroup
+	notices         chan job
 }
 type session struct {
-	key        string
-	generation int64
-	epoch      int64
-	preset     string
-	queue      chan job
-	cancel     context.CancelFunc
-	running    bool
-	busy       *job
+	key           string
+	generation    int64
+	epoch         int64
+	preset        string
+	queue         chan job
+	cancel        context.CancelFunc
+	running       bool
+	busy          *job
+	socialWaiting bool
 }
 type job struct {
-	incoming   Incoming
-	taskID     int64
-	generation int64
-	epoch      int64
-	feedback   string
-	control    bool
+	incoming    Incoming
+	taskID      int64
+	social      bool
+	socialMsgID int64
+	generation  int64
+	epoch       int64
+	feedback    string
+	control     bool
 }
 
 func NewBot(cfg Config, store *Store, transport Transport, agent *Agent, logger *slog.Logger) *Bot {
@@ -77,7 +79,6 @@ func (b *Bot) configSnapshot() Config {
 }
 func (b *Bot) Start(parent context.Context) {
 	b.ctx, b.cancel = context.WithCancel(parent)
-	b.social = make(map[string]*socialRoom)
 	b.socialSlots = make(chan struct{}, max(1, b.cfg.Limits.Concurrency))
 	if b.cfg.Interaction.Enabled && b.cfg.Interaction.reviewPromptPath != "" && b.cfg.Interaction.memesPath != "" {
 		b.workers.Add(1)
@@ -91,7 +92,8 @@ func (b *Bot) Start(parent context.Context) {
 			case <-b.ctx.Done():
 				return
 			case j := <-b.notices:
-				b.record(b.deliver(j, j.feedback, nil), j.taskID)
+				_, err := b.deliver(j, j.feedback, nil)
+				b.record(err, j.taskID)
 			}
 		}
 	}()
@@ -140,9 +142,19 @@ func (b *Bot) Receive(m Incoming) error {
 	}
 	name, arg := command(m.Text)
 	cmd := isCommand(name)
-	if m.Kind == "group" && !m.Mention && !cmd && (m.ReplyID == "" || b.knownPeerReplyLocked(m)) {
-		b.observeLocked(m, true, false)
-		return nil
+	socialEnabled := b.cfg.Interaction.Enabled && m.Kind == "group" && contains(b.cfg.Interaction.Groups, m.ChatID)
+	if m.Kind == "group" && !m.Mention && !cmd {
+		if m.ReplyID == "" {
+			if !socialEnabled {
+				return nil
+			}
+			return b.admitSocialLocked(m)
+		}
+		if socialEnabled {
+			if peer, err := b.store.SocialKnownPeerReply(m.Key(), m.ReplyID); err == nil && peer {
+				return b.admitSocialLocked(m)
+			}
+		}
 	}
 	generation, preset, err := b.store.Session(m.Key(), b.cfg.DefaultModelID)
 	if err != nil {
@@ -152,8 +164,8 @@ func (b *Bot) Receive(m Incoming) error {
 	if err != nil || !accepted {
 		return err
 	}
-	if m.Mention {
-		b.observeLocked(m, false, false)
+	if m.Mention && !cmd && socialEnabled {
+		b.recordDailySocialLocked(m)
 	}
 	s := b.sessions[m.Key()]
 	if s == nil {
@@ -164,6 +176,9 @@ func (b *Bot) Receive(m Incoming) error {
 		b.sessions[m.Key()] = s
 		b.workers.Add(1)
 		go b.runSession(s)
+	}
+	if m.Mention && !cmd {
+		s.socialWaiting = false
 	}
 	j := job{incoming: m, taskID: id, generation: s.generation, epoch: s.epoch}
 	admin := m.Kind == "private" || contains(b.cfg.Access.Admins, m.UserID)
@@ -241,7 +256,9 @@ func (b *Bot) drain(s *session) {
 		select {
 		case pending := <-s.queue:
 			b.pending--
-			b.record(b.store.Status(pending.taskID, "cancelled", context.Canceled, false), pending.taskID)
+			if pending.taskID > 0 {
+				b.record(b.store.Status(pending.taskID, "cancelled", context.Canceled, false), pending.taskID)
+			}
 		default:
 			s.busy = nil
 			return
@@ -270,7 +287,7 @@ func (b *Bot) triggered(ctx context.Context, m Incoming) (*QuotedMessage, bool, 
 		return nil, false, err
 	}
 	if m.Kind == "group" && !m.Mention && !ownFromStore && !quote.IsBot {
-		return nil, false, nil
+		return &quote, false, nil
 	}
 	return &quote, authorized || ownFromStore || quote.IsBot, nil
 }
@@ -330,7 +347,9 @@ func (b *Bot) runJob(s *session, j job) {
 	b.mu.Lock()
 	if s.epoch != j.epoch || s.generation != j.generation {
 		b.mu.Unlock()
-		b.record(b.store.Status(j.taskID, "cancelled", context.Canceled, false), j.taskID)
+		if j.taskID > 0 {
+			b.record(b.store.Status(j.taskID, "cancelled", context.Canceled, false), j.taskID)
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(b.ctx, time.Duration(b.cfg.Limits.TurnSeconds)*time.Second)
@@ -340,7 +359,13 @@ func (b *Bot) runJob(s *session, j job) {
 	b.mu.Unlock()
 	defer func() { cancel(); b.mu.Lock(); s.running = false; s.cancel = nil; b.mu.Unlock() }()
 	if ctx.Err() != nil {
-		b.record(b.store.Status(j.taskID, "cancelled", ctx.Err(), false), j.taskID)
+		if j.taskID > 0 {
+			b.record(b.store.Status(j.taskID, "cancelled", ctx.Err(), false), j.taskID)
+		}
+		return
+	}
+	if j.social {
+		b.runSocialJob(ctx, s, j, nil)
 		return
 	}
 	quote, accepted, quoteErr := b.triggered(ctx, j.incoming)
@@ -356,15 +381,11 @@ func (b *Bot) runJob(s *session, j job) {
 		}
 		return
 	}
-	if j.incoming.Kind == "group" && !j.incoming.Mention {
-		b.mu.Lock()
-		if ctx.Err() == nil && s.epoch == j.epoch {
-			b.observeLocked(j.incoming, !accepted, false)
-		}
-		b.mu.Unlock()
-	}
 	if !accepted {
 		b.record(b.store.Status(j.taskID, "ignored", nil, false), j.taskID)
+		if j.incoming.Kind == "group" && !j.incoming.Mention && ctx.Err() == nil {
+			b.handleFallbackSocial(ctx, s, j, quote)
+		}
 		return
 	}
 
@@ -537,6 +558,7 @@ func (b *Bot) runJob(s *session, j job) {
 		chunkSize = 500
 	}
 	chunks := splitText(CleanMarkdown(text), chunkSize)
+	firstMsgID := ""
 	for i, chunk := range chunks {
 		if i > 0 {
 			select {
@@ -545,10 +567,15 @@ func (b *Bot) runJob(s *session, j job) {
 				return
 			}
 		}
-		if !b.send(s, j, chunk, nil) {
+		msgID, ok := b.sendWithID(s, j, chunk, nil)
+		if !ok {
 			return
 		}
+		if firstMsgID == "" && msgID != "" {
+			firstMsgID = msgID
+		}
 	}
+	b.recordTaskReplyToSocial(j.incoming, j.generation, text, firstMsgID)
 	for _, attachment := range attachments {
 		if !b.send(s, j, "", &attachment) {
 			return
@@ -599,23 +626,27 @@ func splitText(text string, size int) []string {
 	return result
 }
 func (b *Bot) send(s *session, j job, text string, a *Attachment) bool {
+	_, ok := b.sendWithID(s, j, text, a)
+	return ok
+}
+func (b *Bot) sendWithID(s *session, j job, text string, a *Attachment) (string, bool) {
 	b.mu.Lock()
 	valid := s.generation == j.generation && s.epoch == j.epoch && !b.stopped
 	b.mu.Unlock()
 	if !valid {
-		return false
+		return "", false
 	}
-	err := b.deliver(j, text, a)
+	messageID, err := b.deliver(j, text, a)
 	b.record(err, j.taskID)
-	return err == nil
+	return messageID, err == nil
 }
-func (b *Bot) deliver(j job, text string, a *Attachment) error {
+func (b *Bot) deliver(j job, text string, a *Attachment) (string, error) {
 	id, err := b.store.Delivery(j.taskID, text, a)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err = b.store.DeliveryStatus(id, "sending", "", nil); err != nil {
-		return err
+		return "", err
 	}
 	ctx, cancel := context.WithTimeout(b.ctx, 15*time.Second)
 	defer cancel()
@@ -629,9 +660,9 @@ func (b *Bot) deliver(j job, text string, a *Attachment) error {
 		}
 	}
 	if err = b.store.DeliveryStatus(id, status, messageID, sendErr); err != nil {
-		return err
+		return messageID, err
 	}
-	return sendErr
+	return messageID, sendErr
 }
 func (b *Bot) record(err error, task int64) {
 	if err != nil {
@@ -658,12 +689,7 @@ func (b *Bot) applyControl(s *session, j *job, reset bool) error {
 	if s.cancel != nil {
 		s.cancel()
 	}
-	if room := b.social[s.key]; room != nil {
-		room.interrupt()
-		if reset {
-			delete(b.social, s.key)
-		}
-	}
+	s.socialWaiting = false
 	s.epoch++
 	b.drain(s)
 	j.generation = s.generation
@@ -804,7 +830,7 @@ func helpText() string {
 		"/provider <序号|ID> — 切换当前会话模型（需管理员）",
 		"/provider refresh — 刷新模型缓存并同步 listed_models.yaml（需管理员）",
 		"/stop — 停止当前会话正在执行的任务（需管理员）",
-		"/new — 开启新会话并清空当前群旁听窗口（需管理员）",
+		"/new — 开启新会话并重置当前群社交上下文（需管理员）",
 		"/meme list — 查看当前社交梗库（需管理员）",
 		"/meme del <关键词> — 删除指定社交梗条目（需管理员）",
 	}, "\n")

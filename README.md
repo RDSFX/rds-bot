@@ -13,7 +13,7 @@
 | [docs/使用说明.md](docs/使用说明.md) | Windows 部署、PostgreSQL 初始化、Bot 启停、备份与常用只读查询 |
 | [docs/配置说明.md](docs/配置说明.md) | `.config/` 下所有配置文件的逐字段说明与当前默认值 |
 | [docs/事件树.md](docs/事件树.md) | 消息入站、会话调度、工具循环、发送回执与社交 Agent 全链路 |
-| [docs/数据库结构.md](docs/数据库结构.md) | PostgreSQL 九张业务表与字段含义 |
+| [docs/数据库结构.md](docs/数据库结构.md) | PostgreSQL 十张业务表与字段含义 |
 
 ---
 
@@ -55,6 +55,12 @@ go run ./cmd/bot -config .config
 
 旁听指定群聊的普通消息并在合适时机主动接话；明确的 `@Bot` 或引用 Bot 消息仍由任务型 Agent 处理，私聊不旁听。字段与当前默认值见[配置说明](docs/配置说明.md#6-interactionconfigjson)，完整判断流程见[事件树](docs/事件树.md#e10)。
 
+- **与任务型 Agent 同步的五项能力**：
+  - **调度与去重**：普通群聊与已知群友引用消息逐条写入 PostgreSQL `social_messages` 去重，并接入同群串行会话队列即时评估（取消防抖聚合与 `superseded` 丢弃）。
+  - **引用消息还原**：通过 OneBot `get_msg` 还原原发言者、文字（最多 4000 字节）、引用语音转写与引用图片（未知引用在核实归属时复用已查到的 `quote`，不重复请求），按 `[引用内容] / [当前发言]` 拼装。
+  - **语音自动转写**：配置 `web_provider` 时自动通过 `get_record` + `/tools/asr` 转写当前语音与引用语音，失败或未配置时静默降级为 `[语音]` / `[引用语音]`。
+  - **图片统一处理**：合并引用与当前图片（最多 4 张，常规 5 MiB / GIF 原样直传 20 MiB）；无视觉模型复用 `vision_prompt.md`、`vision_cache` 与 `vision_seconds` 写入 `[图片解读]`，视觉模型当前轮直传原图、历史轮替换为 `[历史图片]`。
+  - **持久化上下文**：上下文改由 PostgreSQL `social_messages` 按同会话同代（`generation`）读取（默认最近 100 条、`context_bytes` 128 KiB），同步收录普通群聊、社交发言与任务型 Agent 对话，重启保留，`/new` 同步重置代数。
 - **试运行**：在 `.config/.interaction/config.json` 中设置 `"enabled": true`、`groups`（需同时在 `access.json` 名单内）与 `"shadow_mode": true`，通过 `-check` 后启动；确认决策效果后再将 `shadow_mode` 改为 `false`。
 - **梗库与工具**：推理时保持 `system` 静态不变，仅在 `user` 中按需附带命中的 `memes.json` 条目；内置 `submit_decision` 与 `moegirl_search`（配置 `web_provider` 时额外挂载 `web_search`，存在 `memes.json` 时挂载 `save_meme`），并在存在 `02_nightly_review_prompt.md` 与 `memes.json` 时于进程启动阶段开启单个每日 03:00 离线复盘后台协程更新梗库。
 
@@ -69,7 +75,7 @@ go run ./cmd/bot -config .config
 | `/provider refresh` | 管理员逐个刷新聊天渠道缓存（单渠道超时 20 秒）并同步更新 `listed_models.yaml` |
 | `/provider <ID>` | 管理员切换当前会话模型（支持列表编号或稳定哈希 ID） |
 | `/stop` | 管理员停止当前会话执行并清空等待队列 |
-| `/new` | 管理员开始新会话（保留当前模型，清空本群社交窗口） |
+| `/new` | 管理员开始新会话（保留当前模型，同步重置本群社交上下文代数） |
 | `/meme list` / `/meme del <关键词>` | 管理员查看或删除 `.config/.interaction/memes.json` 梗库条目 |
 
 > 群聊中使用上述指令无需 `@Bot` 或引用 Bot；私聊用户可执行所有指令。
@@ -103,7 +109,7 @@ go run ./cmd/bot -config .config
 ## 核心能力与数据
 
 - **会话与上下文**：同群共享会话并保留发言者身份，私聊独立；按本地 `context_bytes` 从最近完整轮次向前裁剪，历史图片替换为 `[历史图片]`，详细裁剪与引用拼接规则见[事件树](docs/事件树.md#e07)。
-- **数据库**：PostgreSQL 保存 9 张业务表，表结构见[数据库结构](docs/数据库结构.md)，常用查询见[使用说明](docs/使用说明.md#4-常用只读查询)。
+- **数据库**：PostgreSQL 保存 10 张业务表，表结构见[数据库结构](docs/数据库结构.md)，常用查询见[使用说明](docs/使用说明.md#4-常用只读查询)。
 
 ---
 

@@ -226,6 +226,20 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 	if err = a.Store.Append(id, current[0]); err != nil {
 		return "", nil, false, err
 	}
+	if a.Store != nil && a.Config.Interaction.Enabled && m.Kind == "group" && contains(a.Config.Interaction.Groups, m.ChatID) {
+		_, _, _ = a.Store.InsertSocialMessage(m.Dedupe(), SocialMessage{
+			Session:    m.Key(),
+			Generation: generation,
+			MessageID:  m.ID,
+			Role:       "user",
+			Speaker:    socialSpeaker(m.Name),
+			UserID:     m.UserID,
+			Content:    strings.TrimSpace(m.Text),
+			ReplyID:    m.ReplyID,
+			Mention:    m.Mention,
+			HasImage:   len(m.Images) > 0,
+		})
+	}
 	history := projectHistory(rounds)
 	ctx = context.WithValue(ctx, recallKey{}, recallScope{a.Store, id, a.Config.DataDir, a.Config.Limits.ToolBytes})
 	var definitions []ToolDefinition

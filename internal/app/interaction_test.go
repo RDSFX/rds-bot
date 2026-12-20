@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -15,7 +16,7 @@ import (
 
 func socialConfig() Config {
 	c := testConfig()
-	c.Interaction = InteractionConfig{Enabled: true, Shadow: true, Groups: []string{"group"}, Window: 10, Seconds: 60, Budget: 4096, Debounce: 35, MaxWait: 100, Timeout: 2, MaxChars: 20, Rate: 1, prompt: "测试人格", preset: Preset{Model: "social"}}
+	c.Interaction = InteractionConfig{Enabled: true, Shadow: true, Groups: []string{"group"}, Window: 10, Budget: 4096, Timeout: 2, MaxChars: 20, Rate: 1, prompt: "测试人格", preset: Preset{Model: "social"}}
 	return c
 }
 func groupLine(id, text string) Incoming {
@@ -48,7 +49,8 @@ func TestInteractionShadow(t *testing.T) {
 		seen <- batch
 		out := `{"action":"wait"}`
 		if batch.Waiting {
-			out = `{"action":"say","target":3,"text":"zdjd"}`
+			last := batch.Lines[len(batch.Lines)-1]
+			out = fmt.Sprintf(`{"action":"say","target":%d,"text":"zdjd"}`, last.Number)
 		}
 		return Message{Role: "assistant", Content: out}, nil
 	}}
@@ -56,23 +58,22 @@ func TestInteractionShadow(t *testing.T) {
 	m := groupLine("a", "兄弟们")
 	receive(t, b, m)
 	receive(t, b, m)
+	checkDecision(t, s, 1, "ok")
+	batch := <-seen
+	if len(batch.Lines) != 1 || !batch.Lines[0].New {
+		t.Fatal(batch)
+	}
 	reply := groupLine("b", "怎么了")
 	reply.ReplyID = "a"
 	receive(t, b, reply)
-	checkDecision(t, s, 1, "ok")
-	batch := <-seen
-	if len(batch.Lines) != 2 || batch.Lines[1].Reply != 1 {
-		t.Fatal(batch)
-	}
-	receive(t, b, groupLine("c", "康神开播了"))
 	checkDecision(t, s, 2, "shadow")
 	batch = <-seen
-	if !batch.Waiting || batch.Lines[0].New || !batch.Lines[2].New {
+	if !batch.Waiting || len(batch.Lines) != 2 || batch.Lines[0].New || !batch.Lines[1].New || batch.Lines[1].Reply != 1 {
 		t.Fatal(batch)
 	}
 	var count int
 	var candidate, target string
-	if err := s.db.QueryRow("SELECT (SELECT count(*) FROM tasks),candidate,target_id FROM interaction_decisions WHERE id=2").Scan(&count, &candidate, &target); err != nil || count != 0 || candidate != "zdjd" || target != "c" || len(f.sent) != 0 {
+	if err := s.db.QueryRow("SELECT (SELECT count(*) FROM tasks),candidate,target_id FROM interaction_decisions WHERE id=2").Scan(&count, &candidate, &target); err != nil || count != 0 || candidate != "zdjd" || target != "b" || len(f.sent) != 0 {
 		t.Fatal(count, candidate, target, err)
 	}
 }
@@ -130,14 +131,16 @@ func TestInteractionResetCancels(t *testing.T) {
 	receive(t, b, m)
 	awaitSent(t, f)
 	checkDecision(t, s, 1, "cancelled")
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if r := b.social[m.Key()]; r != nil {
-		for _, l := range r.lines {
-			if l.Text == "old" {
-				t.Fatal("old scene survived")
-			}
-		}
+	gen, _, err := s.Session(m.Key(), c.DefaultModelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.SocialHistory(m.Key(), gen, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("old scene survived into new generation: %+v", rows)
 	}
 	if len(f.sent) > 0 {
 		t.Fatal("late reply")
@@ -165,6 +168,12 @@ func TestInteractionConfigAndValidation(t *testing.T) {
 			t.Fatal(g, err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"enabled":true,"groups":["group"],"window_seconds":600,"debounce_ms":1500,"max_wait_ms":5000}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.loadInteraction(); err != nil {
+		t.Fatalf("legacy debounce/window_seconds config should remain compatible: %v", err)
+	}
 	if !c.Interaction.Shadow {
 		t.Fatal("unsafe default")
 	}
@@ -179,17 +188,19 @@ func TestInteractionConfigAndValidation(t *testing.T) {
 	}
 }
 
-func TestInteractionSupersededAndAccess(t *testing.T) {
+func TestInteractionSerialQueueAndAccess(t *testing.T) {
 	c := socialConfig()
 	c.Access.Groups = append(c.Access.Groups, "not-enabled")
 	c.Access.Users = []string{"user"}
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
+	seenBatches := make(chan socialBatch, 4)
 	model := fakeModel{fn: func(ctx context.Context, p Preset, msg []Message) (Message, error) {
 		var batch socialBatch
 		if err := json.Unmarshal([]byte(textContent(msg[1].Content)), &batch); err != nil {
 			return Message{}, err
 		}
+		seenBatches <- batch
 		if len(batch.Lines) == 1 {
 			started <- struct{}{}
 			select {
@@ -197,7 +208,7 @@ func TestInteractionSupersededAndAccess(t *testing.T) {
 			case <-ctx.Done():
 				return Message{}, ctx.Err()
 			}
-			return Message{Role: "assistant", Content: `{"action":"say","target":1,"text":"过时回复"}`}, nil
+			return Message{Role: "assistant", Content: `{"action":"say","target":1,"text":"第一条回复"}`}, nil
 		}
 		return Message{Role: "assistant", Content: `{"action":"silent"}`}, nil
 	}}
@@ -208,11 +219,9 @@ func TestInteractionSupersededAndAccess(t *testing.T) {
 	ignored.ChatID = "group"
 	ignored.UserID = "denied"
 	receive(t, b, ignored)
-	b.mu.Lock()
-	n := len(b.social)
-	b.mu.Unlock()
-	if n != 0 {
-		t.Fatal("unexpected room")
+	var rowCount int
+	if err := s.db.QueryRow("SELECT count(*) FROM social_messages").Scan(&rowCount); err != nil || rowCount != 0 {
+		t.Fatalf("unexpected social_messages rows: count=%d err=%v", rowCount, err)
 	}
 	receive(t, b, groupLine("2", "话题一"))
 	select {
@@ -222,8 +231,13 @@ func TestInteractionSupersededAndAccess(t *testing.T) {
 	}
 	receive(t, b, groupLine("3", "话题二"))
 	close(release)
-	checkDecision(t, s, 1, "superseded")
+	checkDecision(t, s, 1, "shadow")
 	checkDecision(t, s, 2, "ok")
+	b1 := <-seenBatches
+	b2 := <-seenBatches
+	if len(b1.Lines) != 1 || len(b2.Lines) != 2 || b2.Lines[0].Text != "话题一" || b2.Lines[1].Text != "话题二" {
+		t.Fatalf("unexpected serial batches: b1=%+v b2=%+v", b1, b2)
+	}
 	if len(f.sent) > 0 {
 		t.Fatal("unexpected message")
 	}
@@ -813,5 +827,143 @@ func TestSocialConfiguredMaxToolSteps(t *testing.T) {
 	})
 	if status != "ok" || d.Action != "silent" || step != 2 {
 		t.Fatalf("unexpected result: status=%s d=%+v step=%d", status, d, step)
+	}
+}
+
+func TestSocialQuoteAudioAndImagesSync(t *testing.T) {
+	// Mock ASR server for both quoted audio and current audio.
+	asrCalls := 0
+	asrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/tools/asr" {
+			http.NotFound(w, r)
+			return
+		}
+		asrCalls++
+		if asrCalls == 1 {
+			_, _ = w.Write([]byte(`{"text":"引用里的语音内容"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"text":"当前发的语音内容"}`))
+	}))
+	defer asrSrv.Close()
+
+	wavB64 := "base64://" + base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	img1 := "data:image/png;base64," + base64.StdEncoding.EncodeToString(makeTestPNGBytes(32))
+	img2 := "data:image/png;base64," + base64.StdEncoding.EncodeToString(makeTestPNGBytes(40))
+	img3 := "data:image/png;base64," + base64.StdEncoding.EncodeToString(makeTestPNGBytes(48))
+	img4 := "data:image/png;base64," + base64.StdEncoding.EncodeToString(makeTestPNGBytes(56))
+	img5 := "data:image/png;base64," + base64.StdEncoding.EncodeToString(makeTestPNGBytes(64))
+
+	cfg := Config{
+		VisionPrompt: "统一识图提示词",
+		ChatProviders: map[string]ProviderConfig{
+			"web": {BaseURL: asrSrv.URL},
+			"vp":  {BaseURL: "https://example.invalid"},
+		},
+		Tools:          ToolSettings{WebProvider: "web"},
+		NoVisionModels: []NoVisionModel{{Provider: "chat", Model: "text-only"}},
+		Default:        DefaultChannels{Vision: DefaultImage{Provider: "vp", Model: "v-model"}},
+	}
+
+	var visionSys, visionQuestion string
+	var visionImages int
+	model := fakeModel{fn: func(_ context.Context, _ Preset, msgs []Message) (Message, error) {
+		if len(msgs) == 2 && msgs[0].Role == "system" {
+			visionSys = textContent(msgs[0].Content)
+			if parts, ok := msgs[1].Content.([]Part); ok {
+				visionQuestion = parts[0].Text
+				visionImages = len(parts) - 1
+			}
+		}
+		return Message{Role: "assistant", Content: "画面里是一只戴墨镜的柴犬"}, nil
+	}}
+
+	ft := &fakeTransport{
+		sent: make(chan sentMessage, 4),
+		quote: QuotedMessage{
+			UserID: "111",
+			Name:   "张三",
+			Text:   "看看这个梗",
+			Audio:  wavB64,
+			Images: []string{img1, img2, img3},
+		},
+	}
+	b := NewBot(cfg, nil, ft, &Agent{Config: cfg, Model: model, HTTP: asrSrv.Client()}, nil)
+
+	// 1. Quote resolution via transport.Quote + quoted audio ASR + 4-image cap (3 quoted + 2 current -> 4).
+	in := Incoming{
+		SelfID:  "bot",
+		ID:      "m1",
+		Kind:    "group",
+		ChatID:  "g1",
+		UserID:  "222",
+		Name:    "李四",
+		Text:    "笑死",
+		ReplyID: "q1",
+		Audio:   wavB64,
+		Images:  []string{img4, img5},
+	}
+	in = b.prepareSocialQuote(t.Context(), cfg, in, nil)
+	if ft.quoteCalls != 1 {
+		t.Fatalf("expected 1 Quote call, got %d", ft.quoteCalls)
+	}
+	if !strings.Contains(in.Text, "[引用内容]") || !strings.Contains(in.Text, `"张三"`) || !strings.Contains(in.Text, "看看这个梗") || !strings.Contains(in.Text, "[引用语音转写]\n引用里的语音内容") || !strings.Contains(in.Text, "[引用图片 3 张，附在本轮图片列表开头]") || !strings.Contains(in.Text, "[当前发言]\n笑死") {
+		t.Fatalf("unexpected quoted text: %q", in.Text)
+	}
+	if len(in.Images) != 4 || in.Images[0] != img1 || in.Images[3] != img4 {
+		t.Fatalf("expected 3 quoted + 1 current = 4 images in order, got %d", len(in.Images))
+	}
+
+	// 2. Current audio ASR.
+	in = b.prepareSocialAudio(t.Context(), cfg, in)
+	if !strings.Contains(in.Text, "[语音转写]\n当前发的语音内容") {
+		t.Fatalf("expected current audio transcript, got %q", in.Text)
+	}
+
+	// 3. Vision routing uses vision_prompt.md and appends [图片解读].
+	out, direct, keepImg := b.prepareSocialImages(t.Context(), cfg, "bot:group:g1", Preset{Provider: "chat", Model: "text-only"}, in)
+	if len(direct) != 0 || keepImg {
+		t.Fatalf("expected interpreted images to be inlined as text, got direct=%d keepImg=%v", len(direct), keepImg)
+	}
+	if visionSys != "统一识图提示词" || visionImages != 4 || !strings.Contains(visionQuestion, "引用里的语音内容") {
+		t.Fatalf("unexpected vision request: sys=%q images=%d q=%q", visionSys, visionImages, visionQuestion)
+	}
+	if !strings.Contains(out.Text, "[图片解读]\n画面里是一只戴墨镜的柴犬") {
+		t.Fatalf("expected [图片解读] block, got %q", out.Text)
+	}
+
+	// 4. Preloaded quote avoids duplicate get_msg call, and unset web_provider degrades audio gracefully.
+	noWebCfg := cfg
+	noWebCfg.Tools.WebProvider = ""
+	preloaded := &QuotedMessage{UserID: "333", Name: "王五", Text: "旧消息", Audio: wavB64}
+	in2 := b.prepareSocialQuote(t.Context(), noWebCfg, Incoming{SelfID: "bot", Kind: "group", ChatID: "g1", Text: "回一下", ReplyID: "q2", Audio: wavB64}, preloaded)
+	in2 = b.prepareSocialAudio(t.Context(), noWebCfg, in2)
+	if ft.quoteCalls != 1 {
+		t.Fatalf("preloaded quote should not trigger another Quote call, got %d", ft.quoteCalls)
+	}
+	if !strings.Contains(in2.Text, "[引用语音]") || !strings.Contains(in2.Text, "[语音]") {
+		t.Fatalf("expected graceful audio fallback tags, got %q", in2.Text)
+	}
+}
+
+func TestBuildSocialBatchHistoryAndReplyLinks(t *testing.T) {
+	now := time.Now()
+	rows := []SocialMessage{
+		{ID: 10, MessageID: "m1", Role: "user", Speaker: "张三", UserID: "111", Content: "发张图", HasImage: true, Created: now.Add(-2 * time.Minute)},
+		{ID: 11, MessageID: "m2", Role: "assistant", Speaker: "Bot", UserID: "bot", Content: "这是任务型Agent的回复", Created: now.Add(-1 * time.Minute)},
+		{ID: 12, MessageID: "m3", Role: "user", Speaker: "李四", UserID: "222", Content: "[引用内容]\n原发言者 {\"name\":\"张三\",\"user_id\":\"111\"}\n发张图\n[当前发言]\n太典了", ReplyID: "m1", HasImage: true, Created: now},
+	}
+	batch := buildSocialBatch(rows, 12, true, []string{"data:image/png;base64,AA=="})
+	if !batch.Waiting || len(batch.Lines) != 3 || len(batch.batchImages) != 1 {
+		t.Fatalf("unexpected batch metadata: %+v", batch)
+	}
+	if batch.Lines[0].New || !strings.Contains(batch.Lines[0].Text, "[历史图片]") {
+		t.Fatalf("historical direct image should become [历史图片], got %+v", batch.Lines[0])
+	}
+	if !batch.Lines[1].Self || batch.Lines[1].Text != "这是任务型Agent的回复" {
+		t.Fatalf("task reply should be included as Self=true, got %+v", batch.Lines[1])
+	}
+	if !batch.Lines[2].New || batch.Lines[2].Reply != 1 || batch.Lines[2].UserID != "222" || strings.Contains(batch.Lines[2].Text, "[历史图片]") {
+		t.Fatalf("current line should be New=true with reply_to=1 and no [历史图片], got %+v", batch.Lines[2])
 	}
 }

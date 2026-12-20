@@ -194,9 +194,7 @@ func TestVisionTriggerLogs(t *testing.T) {
 		return Message{Role: "assistant", Content: "群友发了跳舞猫动图"}, nil
 	}}, Logs: socialHub}
 	bot := NewBot(cfg, nil, nil, socialAgent, nil)
-	room := &socialRoom{key: "bot:group:g1", lines: []socialLine{{id: "m1", Text: "哈哈 [图片]", New: true, images: []string{gifURI}}}}
-	batch := socialBatch{Lines: append([]socialLine(nil), room.lines...)}
-	bot.enrichSocialImages(t.Context(), room, Preset{Provider: "p", Model: "text-only"}, &batch)
+	bot.prepareSocialImages(t.Context(), cfg, "bot:group:g1", Preset{Provider: "p", Model: "text-only"}, Incoming{ID: "m1", Text: "哈哈", Images: []string{gifURI}})
 	if !seenBeforeComplete {
 		t.Fatal("expected social vision trigger log before model call completed")
 	}
@@ -259,9 +257,7 @@ func TestVisionSecondsIndependentTimeout(t *testing.T) {
 	// Verify social vision enforces vision_seconds independently of social request_seconds.
 	deadlineRemaining = 0
 	bot := NewBot(cfg, nil, nil, &Agent{Config: cfg, Model: model}, nil)
-	room := &socialRoom{key: "bot:group:g1", lines: []socialLine{{id: "m1", Text: "[图片]", New: true, images: []string{gifURI}}}}
-	batch := socialBatch{Lines: append([]socialLine(nil), room.lines...)}
-	bot.enrichSocialImages(t.Context(), room, Preset{Provider: "p", Model: "text-only"}, &batch)
+	bot.prepareSocialImages(t.Context(), cfg, "bot:group:g1", Preset{Provider: "p", Model: "text-only"}, Incoming{ID: "m1", Images: []string{gifURI}})
 	if deadlineRemaining <= 0 || deadlineRemaining > 1500*time.Millisecond {
 		t.Fatalf("unexpected social vision deadline remaining: %v", deadlineRemaining)
 	}

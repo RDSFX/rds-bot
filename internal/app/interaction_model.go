@@ -13,17 +13,17 @@ import (
 )
 
 type InteractionConfig struct {
-	Enabled  bool     `json:"enabled"`
-	Shadow   bool     `json:"shadow_mode"`
-	Groups   []string `json:"groups"`
-	Provider string   `json:"provider"`
-	Model    string   `json:"model"`
-	Window   int      `json:"window_messages"`
-	Seconds  int      `json:"window_seconds"`
-	Budget   int      `json:"context_bytes"`
-	Debounce int      `json:"debounce_ms"`
-	MaxWait  int      `json:"max_wait_ms"`
-	Timeout  int      `json:"request_seconds"`
+	Enabled          bool     `json:"enabled"`
+	Shadow           bool     `json:"shadow_mode"`
+	Groups           []string `json:"groups"`
+	Provider         string   `json:"provider"`
+	Model            string   `json:"model"`
+	Window           int      `json:"window_messages"`
+	Seconds          int      `json:"window_seconds,omitempty"`
+	Budget           int      `json:"context_bytes"`
+	Debounce         int      `json:"debounce_ms,omitempty"`
+	MaxWait          int      `json:"max_wait_ms,omitempty"`
+	Timeout          int      `json:"request_seconds"`
 	MaxChars         int      `json:"max_reply_chars"`
 	Rate             int      `json:"max_replies_per_minute"`
 	MaxToolSteps     int      `json:"max_tool_steps"`
@@ -35,14 +35,14 @@ type InteractionConfig struct {
 
 func (c *Config) loadInteraction() error {
 	dir := filepath.Join(c.Directory, ".interaction")
-	v := InteractionConfig{Shadow: true, Window: 50, Seconds: 600, Budget: 12288, Debounce: 1500, MaxWait: 5000, Timeout: 10, MaxChars: 80, Rate: 3, MaxToolSteps: defaultMaxSocialToolSteps}
+	v := InteractionConfig{Shadow: true, Window: 100, Budget: 128 * 1024, Timeout: 30, MaxChars: 80, Rate: 3, MaxToolSteps: defaultMaxSocialToolSteps}
 	if err := decodeFile(filepath.Join(dir, "config.json"), &v); err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
-	if v.Window < 1 || v.Window > 500 || v.Seconds < 1 || v.Seconds > 86400 || v.Budget < 1024 || v.Budget > 1048576 || v.Debounce < 1 || v.MaxWait < v.Debounce || v.MaxWait > 60000 || v.MaxWait >= v.Seconds*1000 || v.Timeout < 1 || v.Timeout > 120 || v.MaxChars < 1 || v.MaxChars > 500 || v.Rate < 1 || v.Rate > 60 || v.MaxToolSteps < 1 || v.MaxToolSteps > 20 {
+	if v.Window < 1 || v.Window > 500 || v.Budget < 1024 || v.Budget > 1048576 || v.Timeout < 1 || v.Timeout > 120 || v.MaxChars < 1 || v.MaxChars > 500 || v.Rate < 1 || v.Rate > 60 || v.MaxToolSteps < 1 || v.MaxToolSteps > 20 || v.Seconds < 0 || v.Debounce < 0 || v.MaxWait < 0 {
 		return fmt.Errorf(".interaction/config.json 参数范围不正确")
 	}
 	if v.Enabled && len(v.Groups) == 0 {
@@ -195,6 +195,7 @@ type socialLine struct {
 	Number  int    `json:"id"`
 	Time    string `json:"time"`
 	Speaker string `json:"speaker"`
+	UserID  string `json:"user_id,omitempty"`
 	Text    string `json:"text"`
 	Self    bool   `json:"self,omitempty"`
 	Mention bool   `json:"mentions_you,omitempty"`
@@ -202,7 +203,6 @@ type socialLine struct {
 	New     bool   `json:"new,omitempty"`
 	id      string
 	at      time.Time
-	images  []string
 }
 type socialDecision struct {
 	Action    string `json:"action"`
