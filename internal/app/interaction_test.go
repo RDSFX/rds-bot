@@ -1159,3 +1159,61 @@ func TestSocialBudgetTrimsOldMemesAndReportsOversizeDetail(t *testing.T) {
 		t.Fatalf("expected oversize with byte breakdown, got status=%s detail=%q", status, d.errDetail)
 	}
 }
+
+func TestSocialPlainTextAfterToolNudgesToSubmitDecision(t *testing.T) {
+	cfg := InteractionConfig{MaxChars: 100, Budget: 16384, Timeout: 5, MaxToolSteps: 6, prompt: "测试人格"}
+	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "用 bili-video-reader 读一下"}}}
+
+	var step int
+	var sawSkillReminder, sawPlainTextNudge bool
+	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, msgs []Message, _ []ToolDefinition) (Message, error) {
+		step++
+		switch step {
+		case 1:
+			return Message{Role: "assistant", ToolCalls: []ToolCall{{
+				ID:       "rs1",
+				Type:     "function",
+				Function: FunctionCall{Name: socialReadSkillToolName, Arguments: `{"name":"bili-video-reader"}`},
+			}}}, nil
+		case 2:
+			if strings.Contains(textContent(msgs[len(msgs)-1].Content), "[社交模式提醒]") {
+				sawSkillReminder = true
+			}
+			// Simulate model slipping into plain text after reading skill (exact 21:01:54 bug).
+			return Message{Role: "assistant", Content: "读完了 99秒 2.1万播 核心问题：明年是继续当牛马还是当懒羊羊"}, nil
+		case 3:
+			last := msgs[len(msgs)-1]
+			if last.Role == "user" && strings.Contains(textContent(last.Content), "请勿直接输出纯文本") {
+				sawPlainTextNudge = true
+			}
+			return Message{Role: "assistant", ToolCalls: []ToolCall{{
+				ID:       "dec1",
+				Type:     "function",
+				Function: FunctionCall{Name: socialDecisionToolName, Arguments: `{"action":"say","target":1,"text":"读完了 99秒 2.1万播 核心问题：明年是继续当牛马还是当懒羊羊"}`},
+			}}}, nil
+		default:
+			t.Fatalf("unexpected step %d", step)
+			return Message{}, nil
+		}
+	}}
+
+	d, status := cfg.decideWithHooks(t.Context(), model, Preset{Model: "social"}, batch, socialHooks{
+		readSkill: func(json.RawMessage) (ToolResult, error) {
+			return ToolResult{Content: "# bili-video-reader\n读取视频并返回总结"}, nil
+		},
+	})
+	if status != "ok" || d.Action != "say" || !strings.Contains(d.Text, "2.1万播") || !sawSkillReminder || !sawPlainTextNudge || step != 3 {
+		t.Fatalf("expected auto-nudge recovery, got status=%s step=%d reminder=%v nudge=%v d=%+v", status, step, sawSkillReminder, sawPlainTextNudge, d)
+	}
+
+	// Verify it only nudges once (still returns invalid if model persists with plain text).
+	stubbornCalls := 0
+	stubbornModel := toolCaptureModel{fn: func(_ context.Context, _ Preset, _ []Message, _ []ToolDefinition) (Message, error) {
+		stubbornCalls++
+		return Message{Role: "assistant", Content: "我就不调工具"}, nil
+	}}
+	_, status2 := cfg.decide(t.Context(), stubbornModel, Preset{Model: "social"}, batch)
+	if status2 != "invalid" || stubbornCalls != 2 {
+		t.Fatalf("expected single nudge then invalid, got status=%s calls=%d", status2, stubbornCalls)
+	}
+}

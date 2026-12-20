@@ -62,7 +62,7 @@ go run ./cmd/bot -config .config
   - **图片统一处理**：合并引用与当前图片（最多 4 张，常规 5 MiB / GIF 原样直传 20 MiB）；无视觉模型复用 `vision_prompt.md`、`vision_cache` 与 `vision_seconds` 写入 `[图片解读]`，视觉模型当前轮直传原图、历史轮替换为 `[历史图片]`。
   - **持久化上下文**：上下文改由 PostgreSQL `social_messages` 按同会话同代（`generation`）读取（默认最近 100 条、`context_bytes` 128 KiB），同步收录普通群聊、社交发言与任务型 Agent 对话，重启保留，`/new` 同步重置代数。
 - **试运行**：在 `.config/.interaction/config.json` 中设置 `"enabled": true`、`groups`（需同时在 `access.json` 名单内）与 `"shadow_mode": true`，通过 `-check` 后启动；确认决策效果后再将 `shadow_mode` 改为 `false`。
-- **梗库与工具**：推理时保持 `system` 静态不变，仅在 `user` 中按需附带裁剪后剩余上下文命中的 `memes.json` 条目（预算紧张时自动释放旧历史梗并记录 `oversize` 字节明细）；内置 `submit_decision` 与 `moegirl_search`（配置 `web_provider` 时额外挂载 `web_search`，存在 `memes.json` 时挂载 `save_meme`）；配置 `skills_dir` 时额外挂载 `read_skill`，启用 `host_tools` 时再挂载 `attach_file`、`list_dir` 与**仅限已登记/自动发现技能脚本**的 `run_command`（始终禁用任意 Shell `command`），支持主动发送梗图/文件附件（含纯图回复）。在存在 `02_nightly_review_prompt.md` 与 `memes.json` 时于进程启动阶段开启单个每日 03:00 离线复盘后台协程更新梗库。
+- **梗库与工具**：推理时保持 `system` 静态不变，仅在 `user` 中按需附带裁剪后剩余上下文命中的 `memes.json` 条目（预算紧张时自动释放旧历史梗并记录 `oversize` 字节明细）；内置 `submit_decision` 与 `moegirl_search`（配置 `web_provider` 时额外挂载 `web_search`，存在 `memes.json` 时挂载 `save_meme`）；配置 `skills_dir` 时额外挂载 `read_skill`（返回附带 `submit_decision` 提交提醒，模型若误输出纯文本会自动触发一次纠偏重试），启用 `host_tools` 时再挂载 `attach_file`、`list_dir` 与**仅限已登记/自动发现技能脚本**的 `run_command`（始终禁用任意 Shell `command`），支持主动发送梗图/文件附件（含纯图回复）。在存在 `02_nightly_review_prompt.md` 与 `memes.json` 时于进程启动阶段开启单个每日 03:00 离线复盘后台协程更新梗库。
 
 ---
 

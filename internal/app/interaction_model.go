@@ -389,6 +389,7 @@ func (v InteractionConfig) decideWithHooks(ctx context.Context, client ModelClie
 	var m Message
 	var err error
 	var decisionCall *ToolCall
+	plainTextNudged := false
 	var attachments []Attachment
 	seenAttachments := map[string]bool{}
 	appendAttachments := func(atts []Attachment) {
@@ -453,6 +454,14 @@ func (v InteractionConfig) decideWithHooks(ctx context.Context, client ModelClie
 					messages = append(messages, m)
 				}
 				messages = append(messages, Message{Role: "user", Content: "系统提示：当前消息未命中本地梗库，请勿直接输出决策，必须先调用 moegirl_search、web_search 或 read_skill 查询后再决策。"})
+				continue
+			}
+			if step < maxSteps && !plainTextNudged && !looksLikeDecisionJSON(textContent(m.Content)) {
+				plainTextNudged = true
+				if strings.TrimSpace(textContent(m.Content)) != "" {
+					messages = append(messages, m)
+				}
+				messages = append(messages, Message{Role: "user", Content: fmt.Sprintf("系统提示：请勿直接输出纯文本！请立即调用 %s 工具提交本次决策（若要发送刚才的内容，传 action=\"say\"、target=<本批新消息数字id>、text=\"不超过 %d 字的单行文本\"；不发言则传 action=\"silent\"）。", socialDecisionToolName, v.MaxChars)})
 				continue
 			}
 			break
@@ -564,7 +573,8 @@ func (v InteractionConfig) decideWithHooks(ctx context.Context, client ModelClie
 				if res, skillErr := hooks.readSkill(json.RawMessage(call.Function.Arguments)); skillErr != nil {
 					toolOut = "读取技能失败: " + skillErr.Error()
 				} else {
-					toolOut = clip(res.Content, 8192)
+					reminder := fmt.Sprintf("\n\n[社交模式提醒] 完成技能后切勿直接输出纯文本回复，必须调用 %s 工具（action=\"say\"，target=<本批新消息数字id>，text=\"不超过 %d 字的单行文本\"）提交最终回复。", socialDecisionToolName, v.MaxChars)
+					toolOut = clip(res.Content, 8192-len(reminder)) + reminder
 				}
 			case socialSaveMemeToolName:
 				if !lookedUp {
@@ -695,6 +705,11 @@ func (v InteractionConfig) decideWithHooks(ctx context.Context, client ModelClie
 	}
 	d.errDetail = "原因: " + invalidReason + "\n" + rawContent
 	return d, "invalid"
+}
+
+func looksLikeDecisionJSON(s string) bool {
+	trimmed := strings.TrimSpace(stripJSONFence(s))
+	return strings.HasPrefix(trimmed, "{")
 }
 
 func stripJSONFence(s string) string {
