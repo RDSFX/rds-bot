@@ -967,3 +967,159 @@ func TestBuildSocialBatchHistoryAndReplyLinks(t *testing.T) {
 		t.Fatalf("current line should be New=true with reply_to=1 and no [历史图片], got %+v", batch.Lines[2])
 	}
 }
+
+func TestSocialSkillAssetsAndScriptExecution(t *testing.T) {
+	skillsRoot := t.TempDir()
+
+	// 1. Static asset skill (like liangwenfeng-rheostat)
+	rheoDir := filepath.Join(skillsRoot, "liangwenfeng-rheostat")
+	if err := os.MkdirAll(filepath.Join(rheoDir, "assets"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rheoDir, "SKILL.md"), []byte("---\nname: liangwenfeng-rheostat\ndescription: 发送滑动变阻器梗图\n---\n\n使用 assets/liang_zi.png\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rheoDir, "assets", "liang_zi.png"), makeTestPNGBytes(48), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Single-script skill
+	scriptDir := filepath.Join(skillsRoot, "demo-skill")
+	if err := os.MkdirAll(filepath.Join(scriptDir, "scripts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scriptDir, "SKILL.md"), []byte("---\nname: demo-skill\ndescription: 演示脚本技能\n---\n\n运行脚本\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scriptDir, "scripts", "demo.py"), []byte("print('ok')\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	skills, err := loadSkills(skillsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := Config{DataDir: t.TempDir(), Tools: ToolSettings{SkillsDir: skillsRoot, HostTools: true, AllowShell: true}}
+	socialTask := &toolTask{}
+	defer func() {
+		if socialTask.dir != "" {
+			_ = os.RemoveAll(socialTask.dir)
+		}
+	}()
+
+	memesPath := filepath.Join(t.TempDir(), "memes.json")
+	icfg := InteractionConfig{MaxChars: 40, Budget: 16384, Timeout: 5, MaxToolSteps: 6, prompt: "测试人格", memesPath: memesPath}
+	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "档位停小南梁"}}}
+
+	// Case A: read_skill on step 1 satisfies lookup gate; step 2 attaches image + image-only say.
+	var step int
+	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, msgs []Message, tools []ToolDefinition) (Message, error) {
+		step++
+		switch step {
+		case 1:
+			// Must expose read_skill alongside moegirl_search even before lookup.
+			hasRead := false
+			for _, td := range tools {
+				if td.Function.Name == socialReadSkillToolName {
+					hasRead = true
+				}
+				if td.Function.Name == socialDecisionToolName {
+					t.Fatalf("submit_decision should not be exposed before lookup/read_skill")
+				}
+			}
+			if !hasRead {
+				t.Fatalf("expected read_skill on step 1, got %+v", tools)
+			}
+			return Message{
+				Role: "assistant",
+				ToolCalls: []ToolCall{{
+					ID:       "rs1",
+					Type:     "function",
+					Function: FunctionCall{Name: socialReadSkillToolName, Arguments: `{"name":"liangwenfeng-rheostat"}`},
+				}},
+			}, nil
+		case 2:
+			last := msgs[len(msgs)-1]
+			if !strings.Contains(textContent(last.Content), "assets/liang_zi.png") {
+				t.Fatalf("expected staged asset note in read_skill output, got %q", textContent(last.Content))
+			}
+			return Message{
+				Role: "assistant",
+				ToolCalls: []ToolCall{
+					{
+						ID:       "af1",
+						Type:     "function",
+						Function: FunctionCall{Name: socialAttachFileToolName, Arguments: `{"paths":["assets/liang_zi.png"]}`},
+					},
+					{
+						ID:       "dec1",
+						Type:     "function",
+						Function: FunctionCall{Name: socialDecisionToolName, Arguments: `{"action":"say","target":1,"text":""}`},
+					},
+				},
+			}, nil
+		default:
+			t.Fatalf("unexpected step %d", step)
+			return Message{}, nil
+		}
+	}}
+
+	hooks := socialHooks{
+		moegirl:    func(context.Context, string) (string, error) { return "未收录", nil },
+		skillDesc:  buildReadSkillDescription(skills),
+		readSkill:  func(args json.RawMessage) (ToolResult, error) { return executeReadSkill(c, socialTask, skills, args) },
+		attachFile: func(args json.RawMessage) (ToolResult, error) { return executeAttachFile(c, socialTask, args) },
+		listDir:    func(args json.RawMessage) (ToolResult, error) { return executeListDir(c, socialTask, args) },
+		runSkill:   func(ctx context.Context, args json.RawMessage) (ToolResult, error) { return executeSkillScript(ctx, c, socialTask, args, skills) },
+	}
+	d, status := icfg.decideWithHooks(t.Context(), model, Preset{Model: "social"}, batch, hooks)
+	if status != "ok" || d.Action != "say" || d.Text != "" || len(d.Attachments) != 1 || d.Attachments[0].Name != "liang_zi.png" {
+		t.Fatalf("unexpected image-only skill decision: status=%s d=%+v", status, d)
+	}
+	if cand := formatSocialCandidate(d.Text, d.Attachments); cand != "[图片: liang_zi.png]" {
+		t.Fatalf("unexpected formatted candidate: %q", cand)
+	}
+
+	// Case B: executeSkillScript MUST reject arbitrary shell command even when AllowShell=true.
+	if _, err := executeSkillScript(t.Context(), c, socialTask, json.RawMessage(`{"command":"echo hacked"}`), skills); err == nil {
+		t.Fatal("expected arbitrary shell command to be rejected for social agent")
+	}
+
+	// Case C: Failed attach_file paired with submit_decision must NOT finalize decision; allows retry & deduplicates attachments.
+	var retryStep int
+	retryModel := toolCaptureModel{fn: func(_ context.Context, _ Preset, msgs []Message, _ []ToolDefinition) (Message, error) {
+		retryStep++
+		switch retryStep {
+		case 1:
+			return Message{Role: "assistant", ToolCalls: []ToolCall{{
+				ID:       "rs_r",
+				Type:     "function",
+				Function: FunctionCall{Name: socialReadSkillToolName, Arguments: `{"name":"liangwenfeng-rheostat"}`},
+			}}}, nil
+		case 2:
+			// Wrong filename paired with submit_decision -> must be rejected back to model!
+			return Message{Role: "assistant", ToolCalls: []ToolCall{
+				{ID: "af_bad", Type: "function", Function: FunctionCall{Name: socialAttachFileToolName, Arguments: `{"paths":["assets/missing.png"]}`}},
+				{ID: "dec_early", Type: "function", Function: FunctionCall{Name: socialDecisionToolName, Arguments: `{"action":"say","target":1,"text":"梁子"}`}},
+			}}, nil
+		case 3:
+			last := msgs[len(msgs)-1]
+			if last.Role != "tool" || last.ToolCallID != "dec_early" || !strings.Contains(textContent(last.Content), "未生效") {
+				t.Fatalf("expected deferred decision rejection tool message, got %+v", last)
+			}
+			// Attach the same file twice to verify deduplication.
+			return Message{Role: "assistant", ToolCalls: []ToolCall{
+				{ID: "af_ok1", Type: "function", Function: FunctionCall{Name: socialAttachFileToolName, Arguments: `{"paths":["assets/liang_zi.png"]}`}},
+				{ID: "af_ok2", Type: "function", Function: FunctionCall{Name: socialAttachFileToolName, Arguments: `{"paths":["assets/liang_zi.png"]}`}},
+				{ID: "dec_ok", Type: "function", Function: FunctionCall{Name: socialDecisionToolName, Arguments: `{"action":"say","target":1,"text":"梁子"}`}},
+			}}, nil
+		default:
+			t.Fatalf("unexpected retry step %d", retryStep)
+			return Message{}, nil
+		}
+	}}
+	d2, status2 := icfg.decideWithHooks(t.Context(), retryModel, Preset{Model: "social"}, batch, hooks)
+	if status2 != "ok" || d2.Action != "say" || d2.Text != "梁子" || len(d2.Attachments) != 1 || retryStep != 3 {
+		t.Fatalf("unexpected retry/dedupe result: status=%s step=%d d=%+v", status2, retryStep, d2)
+	}
+}

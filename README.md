@@ -62,7 +62,7 @@ go run ./cmd/bot -config .config
   - **图片统一处理**：合并引用与当前图片（最多 4 张，常规 5 MiB / GIF 原样直传 20 MiB）；无视觉模型复用 `vision_prompt.md`、`vision_cache` 与 `vision_seconds` 写入 `[图片解读]`，视觉模型当前轮直传原图、历史轮替换为 `[历史图片]`。
   - **持久化上下文**：上下文改由 PostgreSQL `social_messages` 按同会话同代（`generation`）读取（默认最近 100 条、`context_bytes` 128 KiB），同步收录普通群聊、社交发言与任务型 Agent 对话，重启保留，`/new` 同步重置代数。
 - **试运行**：在 `.config/.interaction/config.json` 中设置 `"enabled": true`、`groups`（需同时在 `access.json` 名单内）与 `"shadow_mode": true`，通过 `-check` 后启动；确认决策效果后再将 `shadow_mode` 改为 `false`。
-- **梗库与工具**：推理时保持 `system` 静态不变，仅在 `user` 中按需附带命中的 `memes.json` 条目；内置 `submit_decision` 与 `moegirl_search`（配置 `web_provider` 时额外挂载 `web_search`，存在 `memes.json` 时挂载 `save_meme`），并在存在 `02_nightly_review_prompt.md` 与 `memes.json` 时于进程启动阶段开启单个每日 03:00 离线复盘后台协程更新梗库。
+- **梗库与工具**：推理时保持 `system` 静态不变，仅在 `user` 中按需附带命中的 `memes.json` 条目；内置 `submit_decision` 与 `moegirl_search`（配置 `web_provider` 时额外挂载 `web_search`，存在 `memes.json` 时挂载 `save_meme`）；配置 `skills_dir` 时额外挂载 `read_skill`，启用 `host_tools` 时再挂载 `attach_file`、`list_dir` 与**仅限已登记/自动发现技能脚本**的 `run_command`（始终禁用任意 Shell `command`），支持主动发送梗图/文件附件（含纯图回复）。在存在 `02_nightly_review_prompt.md` 与 `memes.json` 时于进程启动阶段开启单个每日 03:00 离线复盘后台协程更新梗库。
 
 ---
 
@@ -97,8 +97,8 @@ go run ./cmd/bot -config .config
 | `understand_image` | 传入 `question`，调用 `default.json` 的 `vision` 渠道与 `vision_prompt.md` 解读本轮图片 |
 | `read_skill` | 按 `name` 读取 `skills/` 下对应技能的 `SKILL.md` 说明，附带脚本入口提示并自动将技能 `assets/` 资源复制到当前任务目录 |
 | `list_dir` / `read_file` / `write_file` | 在本轮临时任务目录内读写文件（`write_file` 可设 `attach: true` 作为附件发送） |
-| `attach_file` | 将当前任务目录内已存在的图片或文件（如技能 `assets/` 资源）作为附件发送（最多 8 个） |
-| `run_command` | 执行已登记或自动发现的单脚本 Python 技能（`allow_shell: true` 时也可通过 `command` 执行受独立 ≤45 秒超时保护的 PowerShell / sh 命令） |
+| `attach_file` | 将当前任务目录内已存在的图片或文件（如技能 `assets/` 资源）作为附件发送（自动去重、最多 8 个，支持纯附件回复） |
+| `run_command` | 执行已登记或自动发现的 Python 技能脚本（优先匹配单 `.py` 或 `pipeline.py` / `main.py` / `run.py` / `<技能名>.py`；任务型 Agent 在 `allow_shell: true` 时也可通过 `command` 执行受独立 ≤45 秒超时保护的 PowerShell / sh 命令） |
 
 - **`web_provider`**：引用 `.provider/.chat/` 下的官方 DeepSeek 渠道（如 `o_deepseek`），供 `web_search`、`web_fetch` 与 `transcribe_audio` 共用地址与密钥轮询（单次超时 30 秒，留空关闭）。
 - **语音与图片**：OneBot 语音经 `get_record` 转 WAV（支持 WAV/Ogg，上限 8 MiB）后调用 `POST /tools/asr` 转写；图片最多 4 张（常规图片单张上限 5 MiB，GIF 原样直传不转码、上限放宽至 20 MiB），按 `no_vision_models.json` 与 `vision` 配置决定直传或先解读，独立识图超时由 `limits.json` 的 `vision_seconds`（默认 90 秒）统一控制，且触发识图/直传与结果均写入实时日志面板（详见[事件树](docs/事件树.md#e06)）。

@@ -575,12 +575,16 @@ func (b *Bot) runJob(s *session, j job) {
 			firstMsgID = msgID
 		}
 	}
-	b.recordTaskReplyToSocial(j.incoming, j.generation, text, firstMsgID)
 	for _, attachment := range attachments {
-		if !b.send(s, j, "", &attachment) {
+		msgID, ok := b.sendWithID(s, j, "", &attachment)
+		if !ok {
 			return
 		}
+		if firstMsgID == "" && msgID != "" {
+			firstMsgID = msgID
+		}
 	}
+	b.recordTaskReplyToSocial(j.incoming, j.generation, text, attachments, firstMsgID)
 }
 func splitText(text string, size int) []string {
 	runes := []rune(strings.TrimSpace(text))

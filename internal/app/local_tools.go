@@ -101,17 +101,29 @@ func discoverSkillScript(skillDir, name string) (string, error) {
 		return "", err
 	}
 	var candidates []string
+	byBase := make(map[string]string)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		fn := entry.Name()
-		if strings.HasSuffix(strings.ToLower(fn), ".py") && !strings.HasPrefix(fn, "_") {
-			candidates = append(candidates, filepath.Join(scriptsDir, fn))
+		lower := strings.ToLower(fn)
+		if strings.HasSuffix(lower, ".py") && !strings.HasPrefix(fn, "_") {
+			full := filepath.Join(scriptsDir, fn)
+			candidates = append(candidates, full)
+			byBase[lower] = full
 		}
 	}
 	if len(candidates) == 1 {
 		return candidates[0], nil
+	}
+	if len(candidates) > 1 {
+		underscored := strings.ToLower(strings.ReplaceAll(name, "-", "_")) + ".py"
+		for _, preferred := range []string{"pipeline.py", "main.py", "run.py", underscored} {
+			if full, ok := byBase[preferred]; ok {
+				return full, nil
+			}
+		}
 	}
 	return "", nil
 }
@@ -184,17 +196,32 @@ func loadSkills(dir string) (map[string]skill, error) {
 		if !ok || !utf8.Valid(data) || !strings.HasPrefix(body, "---\n") {
 			return nil, fmt.Errorf("%s/SKILL.md 需要 UTF-8 和元数据", name)
 		}
-		var desc string
+		var descParts []string
+		inDesc := false
 		for _, line := range strings.Split(header, "\n") {
 			if strings.HasPrefix(line, "description:") {
-				desc = strings.TrimSpace(strings.TrimPrefix(line, "description:"))
-				if desc == ">-" {
-					desc = ""
+				val := strings.TrimSpace(strings.TrimPrefix(line, "description:"))
+				if val == ">-" || val == ">" || val == "|-" || val == "|" {
+					descParts = nil
+					inDesc = true
+				} else {
+					val = trimYAMLQuotes(val)
+					if val != "" {
+						descParts = []string{val}
+					} else {
+						descParts = nil
+					}
+					inDesc = true
 				}
-			} else if strings.HasPrefix(line, "  ") {
-				desc += strings.TrimSpace(line)
+			} else if inDesc && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")) {
+				if trimmed := strings.TrimSpace(line); trimmed != "" {
+					descParts = append(descParts, trimmed)
+				}
+			} else {
+				inDesc = false
 			}
 		}
+		desc := strings.TrimSpace(strings.Join(descParts, " "))
 		if desc == "" {
 			return nil, fmt.Errorf("%s 缺少 description", name)
 		}
@@ -210,43 +237,114 @@ func loadSkills(dir string) (map[string]skill, error) {
 	}
 	return out, nil
 }
+func buildReadSkillDescription(skills map[string]skill) string {
+	var names []string
+	for name, s := range skills {
+		names = append(names, name+"："+s.description)
+	}
+	sort.Strings(names)
+	return "按需读取技能说明，调用技能前先阅读。\n" + strings.Join(names, "\n")
+}
+
+func executeReadSkill(c Config, t *toolTask, skills map[string]skill, b json.RawMessage) (ToolResult, error) {
+	var a struct{ Name string }
+	if json.Unmarshal(b, &a) != nil || skills[a.Name].body == "" {
+		return ToolResult{}, fmt.Errorf("未知技能")
+	}
+	s := skills[a.Name]
+	var note strings.Builder
+	note.WriteString("\n\n[技能运行说明]\n")
+	if s.script != "" {
+		fmt.Fprintf(&note, "- 可执行脚本入口：请使用 run_command（传 skill=%q 与 args）执行。\n", a.Name)
+	} else {
+		note.WriteString("- 无可执行脚本入口（请勿调用 run_command 的 skill 参数）。\n")
+	}
+	if len(s.assets) > 0 && c.Tools.HostTools {
+		staged, stageErr := stageSkillAssets(c, t, s)
+		if stageErr != nil {
+			return ToolResult{}, fmt.Errorf("准备技能资源失败: %w", stageErr)
+		}
+		if len(staged) > 0 {
+			note.WriteString("- 技能自带静态资源已就绪于当前任务目录，可直接调用 attach_file 发送给用户（无需搜索磁盘或执行 shell 命令）：\n")
+			for _, rel := range staged {
+				fmt.Fprintf(&note, "  - %s\n", rel)
+			}
+		}
+	}
+	return textResult(s.body+note.String(), nil)
+}
+
+func executeAttachFile(c Config, t *toolTask, b json.RawMessage) (ToolResult, error) {
+	if err := t.workspace(c); err != nil {
+		return ToolResult{}, err
+	}
+	root, err := os.OpenRoot(t.dir)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	defer root.Close()
+	var a struct {
+		Paths []string `json:"paths"`
+	}
+	if json.Unmarshal(b, &a) != nil || len(a.Paths) == 0 {
+		return ToolResult{}, fmt.Errorf("需要非空 paths 列表")
+	}
+	result := ToolResult{Content: "已添加附件：" + strings.Join(a.Paths, ", ")}
+	if err := attachFiles(&result, t.dir, root, a.Paths); err != nil {
+		return ToolResult{}, err
+	}
+	return result, nil
+}
+
+func executeListDir(c Config, t *toolTask, b json.RawMessage) (ToolResult, error) {
+	if err := t.workspace(c); err != nil {
+		return ToolResult{}, err
+	}
+	root, err := os.OpenRoot(t.dir)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	defer root.Close()
+	var a struct{ Path string }
+	if json.Unmarshal(b, &a) != nil || !filepath.IsLocal(a.Path) {
+		return ToolResult{}, fmt.Errorf("需要任务目录相对路径")
+	}
+	f, err := root.Open(a.Path)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	defer f.Close()
+	names, e := f.Readdirnames(500)
+	if e != nil && e != io.EOF {
+		return ToolResult{}, e
+	}
+	sort.Strings(names)
+	return textResult(strings.Join(names, "\n"), nil)
+}
+
+// executeSkillScript runs only registered/discovered skill scripts (never arbitrary shell commands).
+func executeSkillScript(ctx context.Context, c Config, t *toolTask, b json.RawMessage, skills map[string]skill) (ToolResult, error) {
+	if err := t.workspace(c); err != nil {
+		return ToolResult{}, err
+	}
+	root, err := os.OpenRoot(t.dir)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	defer root.Close()
+	safeCfg := c
+	safeCfg.Tools.AllowShell = false
+	return runLocal(ctx, safeCfg, t, root, b, skills)
+}
+
 func registerLocal(r *Registry, c Config) error {
 	skills, err := loadSkills(c.Tools.SkillsDir)
 	if err != nil {
 		return err
 	}
 	if len(skills) > 0 {
-		var names []string
-		for name, s := range skills {
-			names = append(names, name+"："+s.description)
-		}
-		sort.Strings(names)
-		err = addTool(r, "read_skill", "按需读取技能说明，调用技能前先阅读。\n"+strings.Join(names, "\n"), `{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}`, func(ctx context.Context, t *toolTask, b json.RawMessage) (ToolResult, error) {
-			var a struct{ Name string }
-			if json.Unmarshal(b, &a) != nil || skills[a.Name].body == "" {
-				return ToolResult{}, fmt.Errorf("未知技能")
-			}
-			s := skills[a.Name]
-			var note strings.Builder
-			note.WriteString("\n\n[技能运行说明]\n")
-			if s.script != "" {
-				fmt.Fprintf(&note, "- 可执行脚本入口：请使用 run_command（传 skill=%q 与 args）执行。\n", a.Name)
-			} else {
-				note.WriteString("- 无可执行脚本入口（请勿调用 run_command 的 skill 参数）。\n")
-			}
-			if len(s.assets) > 0 && c.Tools.HostTools {
-				staged, stageErr := stageSkillAssets(c, t, s)
-				if stageErr != nil {
-					return ToolResult{}, fmt.Errorf("准备技能资源失败: %w", stageErr)
-				}
-				if len(staged) > 0 {
-					note.WriteString("- 技能自带静态资源已就绪于当前任务目录，可直接调用 attach_file 发送给用户（无需搜索磁盘或执行 shell 命令）：\n")
-					for _, rel := range staged {
-						fmt.Fprintf(&note, "  - %s\n", rel)
-					}
-				}
-			}
-			return textResult(s.body+note.String(), nil)
+		err = addTool(r, "read_skill", buildReadSkillDescription(skills), `{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}`, func(ctx context.Context, t *toolTask, b json.RawMessage) (ToolResult, error) {
+			return executeReadSkill(c, t, skills, b)
 		})
 		if err != nil {
 			return err
@@ -289,6 +387,12 @@ func registerLocal(r *Registry, c Config) error {
 			timeout = max(timeout, time.Duration(c.Limits.TurnSeconds)*time.Second)
 		}
 		err = addToolWithTimeout(r, name, desc, schema, timeout, func(ctx context.Context, t *toolTask, b json.RawMessage) (ToolResult, error) {
+			if name == "attach_file" {
+				return executeAttachFile(c, t, b)
+			}
+			if name == "list_dir" {
+				return executeListDir(c, t, b)
+			}
 			if err := t.workspace(c); err != nil {
 				return ToolResult{}, err
 			}
@@ -299,19 +403,6 @@ func registerLocal(r *Registry, c Config) error {
 			defer root.Close()
 			if name == "run_command" {
 				return runLocal(ctx, c, t, root, b, skills)
-			}
-			if name == "attach_file" {
-				var a struct {
-					Paths []string `json:"paths"`
-				}
-				if json.Unmarshal(b, &a) != nil || len(a.Paths) == 0 {
-					return ToolResult{}, fmt.Errorf("需要非空 paths 列表")
-				}
-				result := ToolResult{Content: "已添加附件：" + strings.Join(a.Paths, ", ")}
-				if err := attachFiles(&result, t.dir, root, a.Paths); err != nil {
-					return ToolResult{}, err
-				}
-				return result, nil
 			}
 			var a struct {
 				Path    string
@@ -342,14 +433,6 @@ func registerLocal(r *Registry, c Config) error {
 				return ToolResult{}, err
 			}
 			defer f.Close()
-			if name == "list_dir" {
-				names, e := f.Readdirnames(500)
-				if e != nil && e != io.EOF {
-					return ToolResult{}, e
-				}
-				sort.Strings(names)
-				return textResult(strings.Join(names, "\n"), nil)
-			}
 			data, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
 			if len(data) > 1<<20 || !utf8.Valid(data) {
 				return ToolResult{}, fmt.Errorf("仅支持 1 MiB 内 UTF-8 文件")

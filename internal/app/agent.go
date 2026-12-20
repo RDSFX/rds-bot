@@ -17,6 +17,8 @@ import (
 	"unicode/utf8"
 )
 
+var errEmptyModelReply = errors.New("模型回复为空")
+
 type ModelClient interface {
 	Complete(context.Context, Preset, []Message, []ToolDefinition) (Message, error)
 }
@@ -91,7 +93,7 @@ func (h *HTTPModel) Complete(ctx context.Context, p Preset, messages []Message, 
 		seen[call.ID] = true
 	}
 	if len(m.ToolCalls) == 0 && strings.TrimSpace(textContent(m.Content)) == "" {
-		return Message{}, fmt.Errorf("模型回复为空")
+		return Message{}, errEmptyModelReply
 	}
 	return m, nil
 }
@@ -245,6 +247,7 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 	var definitions []ToolDefinition
 	definitions = a.Tools.Definitions()
 	var attachments []Attachment
+	seenAttachments := map[string]bool{}
 	seenCalls := map[string]bool{}
 	for step := 0; step <= a.Config.Limits.Steps; step++ {
 		messages, e := buildContext(a.Config.SystemPrompt, history, current, definitions, a.Config.Limits.ContextBytes)
@@ -262,6 +265,12 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 		response, e := a.Model.Complete(callCtx, p, messages, definitions)
 		cancel()
 		if e != nil {
+			if errors.Is(e, errEmptyModelReply) && len(attachments) > 0 {
+				if saveErr := a.Store.Append(id, Message{Role: "assistant", Content: formatSocialCandidate("", attachments)}); saveErr != nil {
+					return "", nil, false, saveErr
+				}
+				return "", attachments, true, nil
+			}
 			a.emitLog(LogEvent{
 				Source:  "task",
 				Level:   "error",
@@ -376,7 +385,13 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 				return "", nil, false, e
 			}
 			current = append(current, toolMessage)
-			attachments = append(attachments, result.Attachments...)
+			for _, att := range result.Attachments {
+				if seenAttachments[att.URL] || len(attachments) >= 8 {
+					continue
+				}
+				seenAttachments[att.URL] = true
+				attachments = append(attachments, att)
+			}
 		}
 	}
 	return "", nil, true, fmt.Errorf("执行步数耗尽")

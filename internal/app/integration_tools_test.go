@@ -496,15 +496,19 @@ func TestSkillAssetsStagingAndAttachFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Auto-discovered single-script skill
+	// 2. Auto-discovered multi-script skill (pipeline.py + helper.py) and frontmatter metadata isolation
 	autoDir := filepath.Join(skillsRoot, "custom-tool")
 	if err := os.MkdirAll(filepath.Join(autoDir, "scripts"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(autoDir, "SKILL.md"), []byte("---\nname: custom-tool\ndescription: 自定义脚本技能\n---\n\n脚本说明\n"), 0600); err != nil {
+	autoMD := "---\nname: custom-tool\ndescription: |\n  自定义脚本技能\n  第二行描述\nmetadata:\n  author: should-not-leak\n---\n\n脚本说明\n"
+	if err := os.WriteFile(filepath.Join(autoDir, "SKILL.md"), []byte(autoMD), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(autoDir, "scripts", "run.py"), []byte("print('ok')\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(autoDir, "scripts", "pipeline.py"), []byte("print('ok')\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(autoDir, "scripts", "helper.py"), []byte("def f(): pass\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -551,7 +555,14 @@ func TestSkillAssetsStagingAndAttachFile(t *testing.T) {
 		t.Fatal("expected empty paths to be rejected")
 	}
 
-	// Auto-discovered script skill reports runnable script entrypoint.
+	// Auto-discovered multi-script skill reports runnable script entrypoint and clean description.
+	loaded, err := loadSkills(skillsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDesc := loaded["custom-tool"].description; strings.Contains(gotDesc, "should-not-leak") || !strings.Contains(gotDesc, "自定义脚本技能") || !strings.Contains(gotDesc, "第二行描述") {
+		t.Fatalf("unexpected frontmatter description: %q", gotDesc)
+	}
 	res2, err := invoke(ctx, r, "read_skill", `{"name":"custom-tool"}`)
 	if err != nil {
 		t.Fatalf("read_skill custom-tool failed: %v", err)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -150,14 +151,21 @@ func (b *Bot) handleFallbackSocial(ctx context.Context, s *session, j job, quote
 	b.runSocialJob(ctx, s, j, quote)
 }
 
-func (b *Bot) recordTaskReplyToSocial(m Incoming, generation int64, replyText, messageID string) {
+func (b *Bot) recordTaskReplyToSocial(m Incoming, generation int64, replyText string, attachments []Attachment, messageID string) {
 	cfg := b.configSnapshot()
 	if b.store == nil || !cfg.Interaction.Enabled || m.Kind != "group" || !contains(cfg.Interaction.Groups, m.ChatID) {
 		return
 	}
-	cleaned := strings.TrimSpace(CleanMarkdown(replyText))
-	if cleaned == "" {
+	content := formatSocialCandidate(CleanMarkdown(replyText), attachments)
+	if content == "" {
 		return
+	}
+	hasImage := false
+	for _, att := range attachments {
+		if att.Type == "image" {
+			hasImage = true
+			break
+		}
 	}
 	if _, _, err := b.store.InsertSocialMessage("", SocialMessage{
 		Session:    m.Key(),
@@ -166,7 +174,8 @@ func (b *Bot) recordTaskReplyToSocial(m Incoming, generation int64, replyText, m
 		Role:       "assistant",
 		Speaker:    "Bot",
 		UserID:     m.SelfID,
-		Content:    cleaned,
+		Content:    content,
+		HasImage:   hasImage,
 	}); err != nil {
 		b.logger.Warn("任务回复同步社交上下文失败", "session", m.Key(), "error", err)
 	}
@@ -267,8 +276,13 @@ func (b *Bot) prepareSocialAudio(ctx context.Context, cfg Config, m Incoming) In
 // vision_prompt.md + vision_cache + vision_seconds for non-vision models, or
 // passing images directly for native-vision models).
 func (b *Bot) prepareSocialImages(ctx context.Context, cfg Config, sessionKey string, p Preset, m Incoming) (Incoming, []string, bool) {
+	out, direct, _, keep := b.prepareSocialImagesWithRaw(ctx, cfg, sessionKey, p, m)
+	return out, direct, keep
+}
+
+func (b *Bot) prepareSocialImagesWithRaw(ctx context.Context, cfg Config, sessionKey string, p Preset, m Incoming) (Incoming, []string, []string, bool) {
 	if len(m.Images) == 0 || b.agent == nil {
-		return m, nil, false
+		return m, nil, nil, false
 	}
 	imgs := append([]string(nil), m.Images...)
 	if len(imgs) > 4 {
@@ -280,18 +294,18 @@ func (b *Bot) prepareSocialImages(ctx context.Context, cfg Config, sessionKey st
 		if err != nil {
 			b.logger.Warn("社交图片解析失败", "session", sessionKey, "error", err)
 			b.emitLog(LogEvent{Source: "social", Level: "warn", Session: sessionKey, Title: "社交图片解析失败", Detail: err.Error()})
-			return m, nil, true
+			return m, nil, nil, true
 		}
 	}
 	prepared, err := b.agent.prepareImages(ctx, Incoming{Images: imgs})
 	if err != nil {
 		b.logger.Warn("社交图片下载失败", "session", sessionKey, "error", err)
 		b.emitLog(LogEvent{Source: "social", Level: "warn", Session: sessionKey, Title: "社交图片解析失败", Detail: err.Error()})
-		return m, nil, true
+		return m, nil, nil, true
 	}
 	resolved := prepared.Images
 	if len(resolved) == 0 {
-		return m, nil, false
+		return m, nil, nil, false
 	}
 	if !cfg.UsesImageInterpreter(p) {
 		mimes, totalBytes := describeImagesForLog(resolved)
@@ -307,18 +321,18 @@ func (b *Bot) prepareSocialImages(ctx context.Context, cfg Config, sessionKey st
 			},
 		})
 		m.Images = resolved
-		return m, resolved, true
+		return m, resolved, resolved, true
 	}
 	if b.agent.Model == nil {
-		return m, nil, true
+		return m, nil, resolved, true
 	}
 	if !cfg.Default.Vision.Enabled() {
 		b.emitLog(LogEvent{Source: "social", Level: "warn", Session: sessionKey, Title: "跳过社交识图（未配置 vision 渠道）", Meta: map[string]any{"images": len(resolved)}})
-		return m, nil, true
+		return m, nil, resolved, true
 	}
 	vcfg, ok := cfg.ChatProviders[cfg.Default.Vision.Provider]
 	if !ok || strings.TrimSpace(cfg.Default.Vision.Model) == "" {
-		return m, nil, true
+		return m, nil, resolved, true
 	}
 	vp := presetFor(vcfg, ModelInfo{
 		Provider: cfg.Default.Vision.Provider,
@@ -360,7 +374,7 @@ func (b *Bot) prepareSocialImages(ctx context.Context, cfg Config, sessionKey st
 				"elapsed_ms": elapsed.Milliseconds(),
 			},
 		})
-		return m, nil, true
+		return m, nil, resolved, true
 	}
 	b.emitLog(LogEvent{
 		Source:  "social",
@@ -378,7 +392,7 @@ func (b *Bot) prepareSocialImages(ctx context.Context, cfg Config, sessionKey st
 	})
 	m.Text = appendSocialBlock(m.Text, "[图片解读]\n"+desc)
 	m.Images = nil
-	return m, nil, false
+	return m, nil, resolved, false
 }
 
 func buildSocialBatch(rows []SocialMessage, currentID int64, waiting bool, directImages []string) socialBatch {
@@ -439,9 +453,18 @@ func (b *Bot) runSocialJob(ctx context.Context, s *session, j job, preloadedQuot
 	incoming.Images = append([]string(nil), incoming.Images...)
 	incoming = b.prepareSocialQuote(ctx, cfg, incoming, preloadedQuote)
 	incoming = b.prepareSocialAudio(ctx, cfg, incoming)
-	var directImages []string
+	var directImages, resolvedImages []string
 	var keepHasImage bool
-	incoming, directImages, keepHasImage = b.prepareSocialImages(ctx, cfg, j.incoming.Key(), p, incoming)
+	incoming, directImages, resolvedImages, keepHasImage = b.prepareSocialImagesWithRaw(ctx, cfg, j.incoming.Key(), p, incoming)
+
+	socialTask := &toolTask{images: resolvedImages}
+	defer func() {
+		if socialTask.dir != "" {
+			if rmErr := os.RemoveAll(socialTask.dir); rmErr != nil {
+				b.logger.Warn("清理社交任务目录失败", "session", j.incoming.Key(), "error", rmErr)
+			}
+		}
+	}()
 
 	content := strings.TrimSpace(incoming.Text)
 	if content == "" && keepHasImage {
@@ -468,9 +491,8 @@ func (b *Bot) runSocialJob(ctx context.Context, s *session, j job, preloadedQuot
 		batch = buildSocialBatch(rows, j.socialMsgID, waiting, directImages)
 	}
 
-	call, stop := context.WithTimeout(ctx, time.Duration(v.Timeout)*time.Second)
 	d, status := socialDecision{}, "cancelled"
-	if valid && call.Err() == nil && len(batch.Lines) > 0 {
+	if valid && ctx.Err() == nil && len(batch.Lines) > 0 {
 		var hooks socialHooks
 		var httpClient *http.Client
 		if b.agent != nil {
@@ -520,17 +542,102 @@ func (b *Bot) runSocialJob(ctx context.Context, s *session, j job, preloadedQuot
 				return fmt.Sprintf("已录入梗库: %s（新增 %d / 更新 %d）", op.Keyword, added, updated), nil
 			}
 		}
-		d, status = v.decideWithHooks(call, b.agent.Model, p, batch, hooks)
-	}
-	if call.Err() != nil {
-		status = "cancelled"
-		if ctx.Err() == nil {
-			status = "timeout"
+		if cfg.Tools.SkillsDir != "" {
+			if skills, loadErr := loadSkills(cfg.Tools.SkillsDir); loadErr != nil {
+				b.logger.Warn("加载社交技能失败", "session", j.incoming.Key(), "error", loadErr)
+			} else if len(skills) > 0 {
+				hooks.skillDesc = buildReadSkillDescription(skills)
+				hooks.readSkill = func(args json.RawMessage) (ToolResult, error) {
+					res, err := executeReadSkill(cfg, socialTask, skills, args)
+					level := "info"
+					detail := clip(res.Content, 300)
+					if err != nil {
+						level = "warn"
+						detail = err.Error()
+					}
+					b.emitLog(LogEvent{Source: "social", Level: level, Session: j.incoming.Key(), Title: "社交读取技能 read_skill", Detail: detail, Meta: map[string]any{"args": string(args)}})
+					return res, err
+				}
+				if cfg.Tools.HostTools {
+					hooks.attachFile = func(args json.RawMessage) (ToolResult, error) {
+						res, err := executeAttachFile(cfg, socialTask, args)
+						level := "info"
+						detail := res.Content
+						if err != nil {
+							level = "warn"
+							detail = err.Error()
+						}
+						b.emitLog(LogEvent{Source: "social", Level: level, Session: j.incoming.Key(), Title: "社交附加文件 attach_file", Detail: detail, Meta: map[string]any{"attachments": len(res.Attachments)}})
+						return res, err
+					}
+					hooks.listDir = func(args json.RawMessage) (ToolResult, error) {
+						res, err := executeListDir(cfg, socialTask, args)
+						level := "info"
+						detail := clip(res.Content, 300)
+						if err != nil {
+							level = "warn"
+							detail = err.Error()
+						}
+						b.emitLog(LogEvent{Source: "social", Level: level, Session: j.incoming.Key(), Title: "社交查看目录 list_dir", Detail: detail})
+						return res, err
+					}
+					hooks.runSkill = func(rctx context.Context, args json.RawMessage) (ToolResult, error) {
+						startedRun := time.Now()
+						res, err := executeSkillScript(rctx, cfg, socialTask, args, skills)
+						level := "info"
+						detail := clip(res.Content, 300)
+						if err != nil {
+							level = "warn"
+							detail = err.Error()
+						}
+						b.emitLog(LogEvent{
+							Source:  "social",
+							Level:   level,
+							Session: j.incoming.Key(),
+							Title:   "社交执行技能脚本 run_command",
+							Detail:  detail,
+							Meta:    map[string]any{"args": string(args), "attachments": len(res.Attachments), "elapsed_ms": time.Since(startedRun).Milliseconds()},
+						})
+						return res, err
+					}
+				}
+			}
 		}
+		d, status = v.decideWithHooks(ctx, b.agent.Model, p, batch, hooks)
 	}
-	stop()
+	if ctx.Err() != nil {
+		status = "cancelled"
+	}
 	elapsed := time.Since(started).Milliseconds()
 	b.finishSocial(ctx, s, j, cfg, p, batch, d, status, elapsed)
+}
+
+func formatSocialCandidate(text string, attachments []Attachment) string {
+	text = strings.TrimSpace(text)
+	if len(attachments) == 0 {
+		return text
+	}
+	names := make([]string, 0, len(attachments))
+	allImages := true
+	for _, att := range attachments {
+		if att.Type != "image" {
+			allImages = false
+		}
+		name := strings.TrimSpace(att.Name)
+		if name == "" {
+			name = att.Type
+		}
+		names = append(names, name)
+	}
+	label := "附件"
+	if allImages {
+		label = "图片"
+	}
+	tag := fmt.Sprintf("[%s: %s]", label, strings.Join(names, ", "))
+	if text == "" {
+		return tag
+	}
+	return text + " " + tag
 }
 
 func (b *Bot) finishSocial(ctx context.Context, s *session, j job, cfg Config, p Preset, batch socialBatch, d socialDecision, status string, elapsed int64) {
@@ -566,13 +673,14 @@ func (b *Bot) finishSocial(ctx context.Context, s *session, j job, cfg Config, p
 		}
 	}
 
+	candidate := formatSocialCandidate(d.Text, d.Attachments)
 	var id int64
-	err := b.store.db.QueryRow(`INSERT INTO interaction_decisions(session,provider,model,shadow,action,target_id,candidate,elapsed_ms,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, j.incoming.Key(), p.Provider, p.Model, v.Shadow, d.Action, target, d.Text, elapsed, status).Scan(&id)
+	err := b.store.db.QueryRow(`INSERT INTO interaction_decisions(session,provider,model,shadow,action,target_id,candidate,elapsed_ms,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, j.incoming.Key(), p.Provider, p.Model, v.Shadow, d.Action, target, candidate, elapsed, status).Scan(&id)
 	level := "info"
 	if status == "timeout" || status == "model_error" || status == "invalid" || status == "oversize" {
 		level = "error"
 	}
-	detail := d.Text
+	detail := candidate
 	if d.errDetail != "" {
 		detail = d.errDetail
 	}
@@ -585,7 +693,7 @@ func (b *Bot) finishSocial(ctx context.Context, s *session, j job, cfg Config, p
 		Session: j.incoming.Key(),
 		Title:   fmt.Sprintf("社交决策 %s [%s]", d.Action, status),
 		Detail:  detail,
-		Meta:    map[string]any{"model": p.Provider + "/" + p.Model, "elapsed_ms": elapsed, "shadow": v.Shadow, "target": target},
+		Meta:    map[string]any{"model": p.Provider + "/" + p.Model, "elapsed_ms": elapsed, "shadow": v.Shadow, "target": target, "attachments": len(d.Attachments)},
 	})
 	if err != nil {
 		b.logger.Error("旁听决策写入失败", "error", err)
@@ -601,12 +709,40 @@ func (b *Bot) finishSocial(ctx context.Context, s *session, j job, cfg Config, p
 	status = "cancelled"
 	if valid {
 		address := Incoming{Kind: "group", ChatID: j.incoming.ChatID, SelfID: j.incoming.SelfID}
-		sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		messageID, err = b.transport.Send(sendCtx, address, d.Text, nil)
-		cancel()
-		status = "unknown"
-		if err == nil {
-			status = "sent"
+		status = "sent"
+		if d.Text != "" {
+			sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			msgID, sendErr := b.transport.Send(sendCtx, address, d.Text, nil)
+			cancel()
+			if sendErr != nil {
+				status = "unknown"
+			} else {
+				messageID = msgID
+			}
+		}
+		if status == "sent" {
+			for i := range d.Attachments {
+				att := d.Attachments[i]
+				sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				msgID, sendErr := b.transport.Send(sendCtx, address, "", &att)
+				cancel()
+				if sendErr != nil {
+					status = "unknown"
+					break
+				}
+				if messageID == "" && msgID != "" {
+					messageID = msgID
+				}
+			}
+		}
+		if status == "sent" {
+			hasImageAtt := false
+			for _, att := range d.Attachments {
+				if att.Type == "image" {
+					hasImageAtt = true
+					break
+				}
+			}
 			if _, _, insErr := b.store.InsertSocialMessage("", SocialMessage{
 				Session:    j.incoming.Key(),
 				Generation: j.generation,
@@ -614,7 +750,8 @@ func (b *Bot) finishSocial(ctx context.Context, s *session, j job, cfg Config, p
 				Role:       "assistant",
 				Speaker:    "Bot",
 				UserID:     j.incoming.SelfID,
-				Content:    d.Text,
+				Content:    candidate,
+				HasImage:   hasImageAtt,
 			}); insErr != nil {
 				b.logger.Warn("社交回复写入上下文失败", "session", j.incoming.Key(), "error", insErr)
 			}
