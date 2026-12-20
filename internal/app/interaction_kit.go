@@ -124,19 +124,26 @@ func loadMemesText(path string) string {
 	return trimmed
 }
 
-func matchedMemesForBatch(path string, batch socialBatch) ([]memeEntry, bool) {
+func loadMemeEntries(path string) []memeEntry {
 	if path == "" {
-		return nil, false
+		return nil
 	}
 	raw := loadMemesText(path)
 	var entries []memeEntry
 	if json.Unmarshal([]byte(raw), &entries) != nil || len(entries) == 0 {
+		return nil
+	}
+	return entries
+}
+
+func matchMemesInLines(entries []memeEntry, lines []socialLine) ([]memeEntry, bool) {
+	if len(entries) == 0 || len(lines) == 0 {
 		return nil, false
 	}
 	seen := make(map[int]bool)
 	var matched []memeEntry
 	hitNew := false
-	for _, l := range batch.Lines {
+	for _, l := range lines {
 		lower := strings.ToLower(l.Text)
 		for i, e := range entries {
 			kw := strings.ToLower(strings.TrimSpace(e.Keyword))
@@ -152,6 +159,10 @@ func matchedMemesForBatch(path string, batch socialBatch) ([]memeEntry, bool) {
 		}
 	}
 	return matched, hitNew
+}
+
+func matchedMemesForBatch(path string, batch socialBatch) ([]memeEntry, bool) {
+	return matchMemesInLines(loadMemeEntries(path), batch.Lines)
 }
 
 func batchMatchesMemes(path string, batch socialBatch) bool {

@@ -304,10 +304,8 @@ func (v InteractionConfig) decideWithSearch(ctx context.Context, client ModelCli
 }
 
 func (v InteractionConfig) decideWithHooks(ctx context.Context, client ModelClient, p Preset, batch socialBatch, hooks socialHooks) (socialDecision, string) {
-	matchedMemes, hitNew := matchedMemesForBatch(v.memesPath, batch)
-	if len(matchedMemes) > 0 {
-		batch.MatchedMemes = matchedMemes
-	}
+	memeEntries := loadMemeEntries(v.memesPath)
+	_, hitNew := matchMemesInLines(memeEntries, batch.Lines)
 	hasHostSkills := hooks.attachFile != nil || hooks.listDir != nil || hooks.runSkill != nil
 	sys := Message{Role: "system", Content: v.systemWithSkillTools(hooks.search != nil, hooks.moegirl != nil, hooks.saveMeme != nil, hooks.readSkill != nil, hasHostSkills)}
 	var maxTools []ToolDefinition
@@ -335,26 +333,50 @@ func (v InteractionConfig) decideWithHooks(ctx context.Context, client ModelClie
 	}
 	toolsDefBytes, _ := json.Marshal(maxTools)
 	toolsCost := len(toolsDefBytes)
-	var user Message
-	for len(batch.Lines) > 0 {
-		raw, _ := json.Marshal(batch)
-		if len(batch.batchImages) > 0 {
-			parts := make([]Part, 0, 1+len(batch.batchImages))
+	sysCost := messageCost(sys)
+	buildUser := func(b socialBatch) Message {
+		raw, _ := json.Marshal(b)
+		if len(b.batchImages) > 0 {
+			parts := make([]Part, 0, 1+len(b.batchImages))
 			parts = append(parts, Part{Type: "text", Text: string(raw)})
-			for _, u := range batch.batchImages {
+			for _, u := range b.batchImages {
 				parts = append(parts, Part{Type: "image_url", ImageURL: &ImageURL{URL: u, Detail: "low"}})
 			}
-			user = Message{Role: "user", Content: parts}
-		} else {
-			user = Message{Role: "user", Content: string(raw)}
+			return Message{Role: "user", Content: parts}
 		}
-		if messageCost(sys)+messageCost(user)+toolsCost+64 <= v.Budget {
+		return Message{Role: "user", Content: string(raw)}
+	}
+	var user Message
+	var lastUserCost int
+	fits := false
+	for len(batch.Lines) > 0 {
+		if len(memeEntries) > 0 {
+			batch.MatchedMemes, _ = matchMemesInLines(memeEntries, batch.Lines)
+		}
+		user = buildUser(batch)
+		lastUserCost = messageCost(user)
+		if sysCost+lastUserCost+toolsCost+64 <= v.Budget {
+			fits = true
+			break
+		}
+		if len(batch.Lines) == 1 {
+			if len(batch.MatchedMemes) > 0 {
+				batch.MatchedMemes = nil
+				user = buildUser(batch)
+				lastUserCost = messageCost(user)
+				if sysCost+lastUserCost+toolsCost+64 <= v.Budget {
+					fits = true
+					break
+				}
+			}
 			break
 		}
 		batch.Lines = batch.Lines[1:]
 	}
-	if len(batch.Lines) == 0 {
-		return socialDecision{}, "oversize"
+	if !fits {
+		detail := fmt.Sprintf("原因: 社交上下文超过 context_bytes 预算 (budget=%d, sys=%d, tools=%d, user=%d, overhead=64；请调大 .interaction/config.json 的 context_bytes)",
+			v.Budget, sysCost, toolsCost, lastUserCost)
+		return socialDecision{errDetail: detail}, "oversize"
 	}
 	if p.Model == "" {
 		return socialDecision{}, "no_model"

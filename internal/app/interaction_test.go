@@ -1123,3 +1123,39 @@ func TestSocialSkillAssetsAndScriptExecution(t *testing.T) {
 		t.Fatalf("unexpected retry/dedupe result: status=%s step=%d d=%+v", status2, retryStep, d2)
 	}
 }
+
+func TestSocialBudgetTrimsOldMemesAndReportsOversizeDetail(t *testing.T) {
+	dir := t.TempDir()
+	memesPath := filepath.Join(dir, "memes.json")
+	hugeMeaning := strings.Repeat("很长的旧梗解释说明", 120)
+	if _, _, _, err := mergeMemes(memesPath, []memeOp{
+		{Action: "ADD", Keyword: "旧梗", Meaning: hugeMeaning, ReplyStyle: "旧接法"},
+	}, maxMemeEntries); err != nil {
+		t.Fatal(err)
+	}
+
+	// Budget is large enough for sys + tools + 1 new line, but too small if old history + huge meme stay attached.
+	cfg := InteractionConfig{MaxChars: 40, Budget: 2600, prompt: "测试人格", memesPath: memesPath}
+	batch := socialBatch{Lines: []socialLine{
+		{Number: 1, New: false, Text: "早前提过一次旧梗"},
+		{Number: 2, New: true, Text: "现在只发个问号?"},
+	}}
+	var gotBatch socialBatch
+	model := fakeModel{fn: func(_ context.Context, _ Preset, msgs []Message) (Message, error) {
+		if err := json.Unmarshal([]byte(textContent(msgs[1].Content)), &gotBatch); err != nil {
+			t.Fatal(err)
+		}
+		return Message{Role: "assistant", Content: `{"action":"silent"}`}, nil
+	}}
+	_, status := cfg.decide(t.Context(), model, Preset{Model: "social"}, batch)
+	if status != "ok" || len(gotBatch.Lines) != 1 || len(gotBatch.MatchedMemes) != 0 {
+		t.Fatalf("expected old line and its meme to be trimmed instead of oversize, got status=%s batch=%+v", status, gotBatch)
+	}
+
+	// Tiny budget triggers oversize with detailed diagnostic breakdown.
+	tinyCfg := InteractionConfig{MaxChars: 40, Budget: 200, prompt: "测试人格"}
+	d, status := tinyCfg.decide(t.Context(), model, Preset{Model: "social"}, socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "hi"}}})
+	if status != "oversize" || !strings.Contains(d.errDetail, "budget=200") || !strings.Contains(d.errDetail, "sys=") || !strings.Contains(d.errDetail, "tools=") || !strings.Contains(d.errDetail, "user=") {
+		t.Fatalf("expected oversize with byte breakdown, got status=%s detail=%q", status, d.errDetail)
+	}
+}
