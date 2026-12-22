@@ -184,7 +184,7 @@ func LoadConfig(directory string) (Config, error) {
 		if !utf8.Valid(data) {
 			return c, fmt.Errorf("%s 必须为 UTF-8", promptPath)
 		}
-		c.SystemPrompt = string(data)
+		c.SystemPrompt = strings.TrimPrefix(string(data), "\ufeff")
 	} else if !os.IsNotExist(e) {
 		return c, e
 	}
@@ -531,28 +531,32 @@ func (c Config) ProviderNames() ([]string, error) {
 	sort.Strings(names)
 	return names, nil
 }
-func (c Config) LoadCachedProvider(name string) (map[string]ModelInfo, map[string]Preset, error) {
+func (c Config) LoadCachedProviderConfig(name string) (ProviderConfig, map[string]ModelInfo, map[string]Preset, error) {
 	var p ProviderConfig
 	if err := decodeFile(filepath.Join(c.ProvidersDir, ".chat", name+".json"), &p); err != nil {
-		return nil, nil, err
+		return p, nil, nil, err
 	}
 	if err := p.prepare(name, c.chatCursors); err != nil {
-		return nil, nil, err
+		return p, nil, nil, err
 	}
 	cache, err := loadProviderCache(c.ProvidersDir, "chat-"+name)
 	if err != nil {
-		return nil, nil, err
+		return p, nil, nil, err
 	}
 	models := map[string]ModelInfo{}
 	presets := map[string]Preset{}
 	for _, model := range cache.Models {
-		if model.Provider != name || model.ID != stableModelID(name, model.Name) {
+		if model.Provider != name || model.Name == "" || model.ID != stableModelID(name, model.Name) {
 			continue
 		}
 		models[model.ID] = model
 		presets[model.ID] = presetFor(p, model)
 	}
-	return models, presets, nil
+	return p, models, presets, nil
+}
+func (c Config) LoadCachedProvider(name string) (map[string]ModelInfo, map[string]Preset, error) {
+	_, models, presets, err := c.LoadCachedProviderConfig(name)
+	return models, presets, err
 }
 
 func chooseDefaultModel(models map[string]ModelInfo, provider ...string) string {

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -25,7 +26,7 @@ func testDSN(t *testing.T) string {
 			t.Fatal("请启动测试 PostgreSQL 或设置 RDS_TEST_DATABASE_URL")
 		}
 		u, _ := url.Parse("postgres://rds_bot@127.0.0.1:5432/rds_bot_test?sslmode=disable&connect_timeout=5")
-		u.User = url.UserPassword("rds_bot", string(raw))
+		u.User = url.UserPassword("rds_bot", strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff")))
 		dsn = u.String()
 	}
 	u, err := url.Parse(dsn)

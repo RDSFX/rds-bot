@@ -183,6 +183,7 @@ func StartLogServer(ctx context.Context, addr string, hub *LogHub) (string, erro
 	srv := &http.Server{
 		Handler:           hub.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	go func() {
 		<-ctx.Done()

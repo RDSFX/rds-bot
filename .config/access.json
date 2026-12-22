@@ -1,6 +1,6 @@
 {
   "private": true,
-  "groups": [""],
-  "users": [""],
-  "admins": [""]
+  "groups": [],
+  "users": [],
+  "admins": []
 }

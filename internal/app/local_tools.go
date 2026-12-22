@@ -532,6 +532,48 @@ func shellCommandTimeout(turnSeconds int) time.Duration {
 	return d
 }
 
+func isTextSkillFlag(flag string) bool {
+	switch flag {
+	case "--prompt", "-p", "--negative-prompt", "--query", "-q", "--text", "--keyword":
+		return true
+	default:
+		return false
+	}
+}
+
+func isForbiddenSkillPath(value string) bool {
+	return value != "" && (filepath.IsAbs(value) || filepath.VolumeName(value) != "" || strings.HasPrefix(value, "/") || strings.HasPrefix(value, "\\") || strings.Contains("/"+strings.ReplaceAll(value, "\\", "/")+"/", "/../"))
+}
+
+func validateSkillArgs(args []string) error {
+	skipNext := false
+	for _, arg := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if isTextSkillFlag(arg) {
+			skipNext = true
+			continue
+		}
+		value := arg
+		if strings.HasPrefix(arg, "-") {
+			flag, flagVal, hasEq := strings.Cut(arg, "=")
+			if !hasEq {
+				continue
+			}
+			if isTextSkillFlag(flag) {
+				continue
+			}
+			value = flagVal
+		}
+		if isForbiddenSkillPath(value) {
+			return fmt.Errorf("技能参数请使用任务目录内的相对路径")
+		}
+	}
+	return nil
+}
+
 func runLocal(ctx context.Context, c Config, t *toolTask, root *os.Root, b json.RawMessage, skills map[string]skill) (ToolResult, error) {
 	var a struct {
 		Skill, Command string
@@ -561,14 +603,8 @@ func runLocal(ctx context.Context, c Config, t *toolTask, root *os.Root, b json.
 		if script == "" {
 			return ToolResult{}, fmt.Errorf("未知技能入口")
 		}
-		for _, arg := range a.Args {
-			_, value, hasValue := strings.Cut(arg, "=")
-			if !hasValue || !strings.HasPrefix(arg, "--") {
-				value = arg
-			}
-			if value != "" && (filepath.IsAbs(value) || filepath.VolumeName(value) != "" || strings.HasPrefix(value, "/") || strings.HasPrefix(value, "\\") || strings.Contains("/"+strings.ReplaceAll(value, "\\", "/")+"/", "/../")) {
-				return ToolResult{}, fmt.Errorf("技能参数请使用任务目录内的相对路径")
-			}
+		if err := validateSkillArgs(a.Args); err != nil {
+			return ToolResult{}, err
 		}
 		cmd = exec.CommandContext(cmdCtx, skillPython(c.Tools.SkillsDir), append([]string{"-X", "utf8", "-B", script}, a.Args...)...)
 		cmd.Env = append(os.Environ(), "RDS_SKILLS_CONFIG="+filepath.Join(c.Directory, ".skills"))

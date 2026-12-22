@@ -2,5 +2,5 @@
   "data_dir": "data",
   "database": "postgres://rds_bot@127.0.0.1:5432/rds_bot?sslmode=disable&connect_timeout=5",
   "password_file": ".postgres/bot.txt",
-  "log_addr": "0.0.0.0:18080"
+  "log_addr": "127.0.0.1:18080"
 }

@@ -741,6 +741,7 @@ func TestProviderCommandListsRefreshesAndSwitchesID(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := testConfig()
+	c.Directory = dir
 	c.ProvidersDir = providerDir
 	c.Models["one"] = ModelInfo{ID: "one", Provider: "test", Name: "one"}
 	bot, store, transport := setupBot(t, c, fakeModel{fn: func(context.Context, Preset, []Message) (Message, error) {
@@ -967,48 +968,6 @@ func TestInvalidProviderKeys(t *testing.T) {
 		p.BaseURL = "https://example.com"
 		if p.prepare("demo", nil) == nil {
 			t.Fatal("accepted invalid keys")
-		}
-	}
-}
-
-func TestProviderDisplayModels(t *testing.T) {
-	all := map[string]ModelInfo{
-		"1":  {ID: "1", Provider: "tp_zs-lab-deepseek", Name: "deepseek-v3"},
-		"2":  {ID: "2", Provider: "tp_zs-lab-deepseek", Name: "deepseek-r1"},
-		"3":  {ID: "3", Provider: "tp_zs-lab-deepseek", Name: "other-model"},
-		"4":  {ID: "4", Provider: "o_deepseek", Name: "deepseek-flash"},
-		"5":  {ID: "5", Provider: "o_deepseek", Name: "deepseek-v4-pro"},
-		"6":  {ID: "6", Provider: "tp_hhapi-claude", Name: "claude-1"},
-		"7":  {ID: "7", Provider: "tp_hhapi-claude", Name: "claude-2"},
-		"8":  {ID: "8", Provider: "tp_hhapi-claude", Name: "claude-3"},
-		"9":  {ID: "9", Provider: "tp_hhapi-claude", Name: "claude-4"},
-		"10": {ID: "10", Provider: "tp_hhapi-claude", Name: "claude-5"},
-		"11": {ID: "11", Provider: "tp_hhapi-claude", Name: "claude-6"},
-		"12": {ID: "12", Provider: "tp_hhapi-claude", Name: "claude-7"},
-		"13": {ID: "13", Provider: "demo", Name: "alpha"},
-		"14": {ID: "14", Provider: "demo", Name: "beta"},
-	}
-	got := providerDisplayModels(all)
-	want := []string{
-		"demo/beta",
-		"demo/alpha",
-		"o_deepseek/deepseek-v4-pro",
-		"o_deepseek/deepseek-flash",
-		"tp_hhapi-claude/claude-7",
-		"tp_hhapi-claude/claude-6",
-		"tp_hhapi-claude/claude-5",
-		"tp_hhapi-claude/claude-4",
-		"tp_hhapi-claude/claude-3",
-		"tp_hhapi-claude/claude-2",
-		"tp_zs-lab-deepseek/deepseek-v3",
-		"tp_zs-lab-deepseek/deepseek-r1",
-	}
-	if len(got) != len(want) {
-		t.Fatalf("len=%d, want %d: %+v", len(got), len(want), got)
-	}
-	for i, w := range want {
-		if got[i].Provider+"/"+got[i].Name != w {
-			t.Fatalf("got[%d]=%s/%s, want %s", i, got[i].Provider, got[i].Name, w)
 		}
 	}
 }

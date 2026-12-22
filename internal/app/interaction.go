@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -433,6 +434,22 @@ func buildSocialBatch(rows []SocialMessage, currentID int64, waiting bool, direc
 	return socialBatch{Lines: lines, Waiting: waiting, batchImages: directImages}
 }
 
+func (b *Bot) cachedSocialSkills(dir string) map[string]skill {
+	b.socialSkillsMu.Lock()
+	defer b.socialSkillsMu.Unlock()
+	if b.socialSkillsLoaded {
+		return b.socialSkills
+	}
+	skills, err := loadSkills(dir)
+	if err != nil {
+		b.logger.Warn("加载社交技能失败", "dir", dir, "error", err)
+		return nil
+	}
+	b.socialSkills = skills
+	b.socialSkillsLoaded = true
+	return skills
+}
+
 func (b *Bot) runSocialJob(ctx context.Context, s *session, j job, preloadedQuote *QuotedMessage) {
 	select {
 	case b.socialSlots <- struct{}{}:
@@ -499,7 +516,9 @@ func (b *Bot) runSocialJob(ctx context.Context, s *session, j job, preloadedQuot
 			httpClient = b.agent.HTTP
 		}
 		hooks.moegirl = func(mctx context.Context, query string) (string, error) {
-			res, err := searchMoegirl(mctx, httpClient, "", query)
+			mgCtx, cancel := context.WithTimeout(mctx, 15*time.Second)
+			defer cancel()
+			res, err := searchMoegirl(mgCtx, httpClient, "", query)
 			if err != nil {
 				b.emitLog(LogEvent{
 					Source:  "social",
@@ -543,9 +562,7 @@ func (b *Bot) runSocialJob(ctx context.Context, s *session, j job, preloadedQuot
 			}
 		}
 		if cfg.Tools.SkillsDir != "" {
-			if skills, loadErr := loadSkills(cfg.Tools.SkillsDir); loadErr != nil {
-				b.logger.Warn("加载社交技能失败", "session", j.incoming.Key(), "error", loadErr)
-			} else if len(skills) > 0 {
+			if skills := b.cachedSocialSkills(cfg.Tools.SkillsDir); len(skills) > 0 {
 				hooks.skillDesc = buildReadSkillDescription(skills)
 				hooks.readSkill = func(args json.RawMessage) (ToolResult, error) {
 					res, err := executeReadSkill(cfg, socialTask, skills, args)
@@ -640,6 +657,14 @@ func formatSocialCandidate(text string, attachments []Attachment) string {
 	return text + " " + tag
 }
 
+func deliveryErrStatus(err error) string {
+	var deliveryErr *DeliveryError
+	if errors.As(err, &deliveryErr) && !deliveryErr.Unknown {
+		return "failed"
+	}
+	return "unknown"
+}
+
 func (b *Bot) finishSocial(ctx context.Context, s *session, j job, cfg Config, p Preset, batch socialBatch, d socialDecision, status string, elapsed int64) {
 	v := cfg.Interaction
 	target := ""
@@ -710,13 +735,16 @@ func (b *Bot) finishSocial(ctx context.Context, s *session, j job, cfg Config, p
 	if valid {
 		address := Incoming{Kind: "group", ChatID: j.incoming.ChatID, SelfID: j.incoming.SelfID}
 		status = "sent"
+		sentText := false
+		var sentAttachments []Attachment
 		if d.Text != "" {
 			sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			msgID, sendErr := b.transport.Send(sendCtx, address, d.Text, nil)
 			cancel()
 			if sendErr != nil {
-				status = "unknown"
+				status = deliveryErrStatus(sendErr)
 			} else {
+				sentText = true
 				messageID = msgID
 			}
 		}
@@ -727,17 +755,23 @@ func (b *Bot) finishSocial(ctx context.Context, s *session, j job, cfg Config, p
 				msgID, sendErr := b.transport.Send(sendCtx, address, "", &att)
 				cancel()
 				if sendErr != nil {
-					status = "unknown"
+					status = deliveryErrStatus(sendErr)
 					break
 				}
+				sentAttachments = append(sentAttachments, att)
 				if messageID == "" && msgID != "" {
 					messageID = msgID
 				}
 			}
 		}
-		if status == "sent" {
+		if sentText || len(sentAttachments) > 0 {
+			actualText := ""
+			if sentText {
+				actualText = d.Text
+			}
+			actualContent := formatSocialCandidate(actualText, sentAttachments)
 			hasImageAtt := false
-			for _, att := range d.Attachments {
+			for _, att := range sentAttachments {
 				if att.Type == "image" {
 					hasImageAtt = true
 					break
@@ -750,7 +784,7 @@ func (b *Bot) finishSocial(ctx context.Context, s *session, j job, cfg Config, p
 				Role:       "assistant",
 				Speaker:    "Bot",
 				UserID:     j.incoming.SelfID,
-				Content:    candidate,
+				Content:    actualContent,
 				HasImage:   hasImageAtt,
 			}); insErr != nil {
 				b.logger.Warn("社交回复写入上下文失败", "session", j.incoming.Key(), "error", insErr)

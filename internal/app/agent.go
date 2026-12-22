@@ -99,12 +99,20 @@ func (h *HTTPModel) Complete(ctx context.Context, p Preset, messages []Message, 
 }
 
 type Agent struct {
-	Config Config
-	Store  *Store
-	Tools  *Registry
-	Model  ModelClient
-	HTTP   *http.Client
-	Logs   *LogHub
+	Config   Config
+	Store    *Store
+	Tools    *Registry
+	Model    ModelClient
+	HTTP     *http.Client
+	Logs     *LogHub
+	configFn func() Config
+}
+
+func (a *Agent) config() Config {
+	if a != nil && a.configFn != nil {
+		return a.configFn()
+	}
+	return a.Config
 }
 
 func (a *Agent) emitLog(ev LogEvent) {
@@ -220,6 +228,8 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 	} else {
 		ctx = context.WithValue(ctx, taskKey{}, &toolTask{id: id})
 	}
+	cfg := a.config()
+	hadImages := len(m.Images) > 0
 	ctx, m, err = a.prepareTask(ctx, m, p)
 	if err != nil {
 		return "", nil, false, err
@@ -228,7 +238,7 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 	if err = a.Store.Append(id, current[0]); err != nil {
 		return "", nil, false, err
 	}
-	if a.Store != nil && a.Config.Interaction.Enabled && m.Kind == "group" && contains(a.Config.Interaction.Groups, m.ChatID) {
+	if a.Store != nil && cfg.Interaction.Enabled && m.Kind == "group" && contains(cfg.Interaction.Groups, m.ChatID) {
 		_, _, _ = a.Store.InsertSocialMessage(m.Dedupe(), SocialMessage{
 			Session:    m.Key(),
 			Generation: generation,
@@ -239,7 +249,7 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 			Content:    strings.TrimSpace(m.Text),
 			ReplyID:    m.ReplyID,
 			Mention:    m.Mention,
-			HasImage:   len(m.Images) > 0,
+			HasImage:   len(m.Images) > 0 || (hadImages && !strings.Contains(m.Text, "[图片解读]")),
 		})
 	}
 	history := projectHistory(rounds)

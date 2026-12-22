@@ -151,6 +151,8 @@ func (o *OneBot) ResolveAudio(ctx context.Context, id string) (string, error) {
 	}
 	return "", fmt.Errorf("get_record 未返回语音")
 }
+var audioHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
 func (c Config) transcribe(ctx context.Context, src string) (string, error) {
 	var reader io.Reader
 	switch {
@@ -161,7 +163,7 @@ func (c Config) transcribe(ctx context.Context, src string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := audioHTTPClient.Do(req)
 		if err != nil {
 			return "", err
 		}
@@ -223,7 +225,7 @@ func (c Config) transcribeReader(ctx context.Context, reader io.Reader) (string,
 }
 
 func (a *Agent) prepareTask(ctx context.Context, m Incoming, p Preset) (context.Context, Incoming, error) {
-	c := a.Config
+	c := a.config()
 	t, _ := ctx.Value(taskKey{}).(*toolTask)
 	if t == nil {
 		t = &toolTask{}

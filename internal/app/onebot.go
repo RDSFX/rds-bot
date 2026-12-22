@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -68,10 +69,10 @@ func (o *OneBot) Start(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		slog.Warn("OneBot 连接中断", "error", err, "retry_in", backoff)
 		if connected {
 			backoff = time.Second
 		}
+		slog.Warn("OneBot 连接中断", "error", err, "retry_in", backoff)
 		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
@@ -149,7 +150,9 @@ func parseOneBot(event oneBotEvent) (Incoming, error) {
 		return Incoming{}, fmt.Errorf("不支持消息类型 %q", event.MessageType)
 	}
 	var segments []segment
-	if err := json.Unmarshal(event.Message, &segments); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(event.Message))
+	dec.UseNumber()
+	if err := dec.Decode(&segments); err != nil {
 		return Incoming{}, fmt.Errorf("请将 OneBot 消息格式设为 array: %w", err)
 	}
 	message := Incoming{
@@ -170,14 +173,14 @@ func parseOneBot(event oneBotEvent) (Incoming, error) {
 			value, _ := part.Data["text"].(string)
 			text.WriteString(value)
 		case "at":
-			target := fmt.Sprint(part.Data["qq"])
+			target := segmentIDString(part.Data["qq"])
 			if target == message.SelfID {
 				message.Mention = true
 			} else {
 				fmt.Fprintf(&text, " @%s ", target)
 			}
 		case "reply":
-			message.ReplyID = fmt.Sprint(part.Data["id"])
+			message.ReplyID = segmentIDString(part.Data["id"])
 		case "record":
 			message.Audio, _ = part.Data["file"].(string)
 			if message.Audio == "" {
@@ -493,6 +496,23 @@ func imageDataURI(encoded string) (string, error) {
 		return "", fmt.Errorf("图片超过 %s", label)
 	}
 	return "data:" + mime + ";base64," + encoded, nil
+}
+
+func segmentIDString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case json.Number:
+		return x.String()
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case float64:
+		return strconv.FormatInt(int64(x), 10)
+	default:
+		return fmt.Sprint(x)
+	}
 }
 
 func numericID(value string) any {

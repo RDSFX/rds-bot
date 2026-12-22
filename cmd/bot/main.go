@@ -54,7 +54,7 @@ func main() {
 	defer store.Close()
 	logs := app.NewLogHub(500)
 	model := &app.HTTPModel{Client: &http.Client{}}
-	agent := &app.Agent{Config: cfg, Store: store, Tools: tools, Model: model, HTTP: &http.Client{Timeout: 20 * time.Second}, Logs: logs}
+	agent := &app.Agent{Config: cfg, Store: store, Tools: tools, Model: model, HTTP: &http.Client{Timeout: 35 * time.Second}, Logs: logs}
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	transport := app.NewOneBot(cfg.OneBot.URL, cfg.OneBot.AccessToken)
 	bot := app.NewBot(cfg, store, transport, agent, logger)

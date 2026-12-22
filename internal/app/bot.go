@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,9 +23,12 @@ type Bot struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	mu              sync.Mutex
-	sessions        map[string]*session
-	dailySocialLogs map[string][]string
-	socialSlots     chan struct{}
+	sessions           map[string]*session
+	dailySocialLogs    map[string][]string
+	socialSkills       map[string]skill
+	socialSkillsLoaded bool
+	socialSkillsMu     sync.Mutex
+	socialSlots        chan struct{}
 	semaphore       chan struct{}
 	pending         int
 	stopped         bool
@@ -63,7 +65,11 @@ func NewBot(cfg Config, store *Store, transport Transport, agent *Agent, logger 
 	if agent != nil {
 		logs = agent.Logs
 	}
-	return &Bot{cfg: cfg, store: store, transport: transport, agent: agent, Logs: logs, logger: logger, sessions: make(map[string]*session), notices: make(chan job, 16), semaphore: make(chan struct{}, cfg.Limits.Concurrency)}
+	b := &Bot{cfg: cfg, store: store, transport: transport, agent: agent, Logs: logs, logger: logger, sessions: make(map[string]*session), notices: make(chan job, 16), semaphore: make(chan struct{}, cfg.Limits.Concurrency)}
+	if agent != nil {
+		agent.configFn = b.configSnapshot
+	}
+	return b
 }
 
 func (b *Bot) emitLog(ev LogEvent) {
@@ -135,14 +141,21 @@ func (b *Bot) Receive(m Incoming) error {
 	} else if !b.cfg.Access.Private {
 		return nil
 	}
+	name, arg := command(m.Text)
+	cmd := isCommand(name)
+	cfgSnap := b.configSnapshot()
+	socialEnabled := cfgSnap.Interaction.Enabled && m.Kind == "group" && contains(cfgSnap.Interaction.Groups, m.ChatID)
+	knownPeerReply := false
+	if m.Kind == "group" && !m.Mention && !cmd && m.ReplyID != "" && socialEnabled {
+		if peer, err := b.store.SocialKnownPeerReply(m.Key(), m.ReplyID); err == nil && peer {
+			knownPeerReply = true
+		}
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.stopped || b.ctx.Err() != nil {
 		return context.Canceled
 	}
-	name, arg := command(m.Text)
-	cmd := isCommand(name)
-	socialEnabled := b.cfg.Interaction.Enabled && m.Kind == "group" && contains(b.cfg.Interaction.Groups, m.ChatID)
 	if m.Kind == "group" && !m.Mention && !cmd {
 		if m.ReplyID == "" {
 			if !socialEnabled {
@@ -150,10 +163,8 @@ func (b *Bot) Receive(m Incoming) error {
 			}
 			return b.admitSocialLocked(m)
 		}
-		if socialEnabled {
-			if peer, err := b.store.SocialKnownPeerReply(m.Key(), m.ReplyID); err == nil && peer {
-				return b.admitSocialLocked(m)
-			}
+		if knownPeerReply {
+			return b.admitSocialLocked(m)
 		}
 	}
 	generation, preset, err := b.store.Session(m.Key(), b.cfg.DefaultModelID)
@@ -190,6 +201,7 @@ func (b *Bot) Receive(m Incoming) error {
 	}
 	if j.feedback == "" && (name == "/stop" || name == "/new") {
 		if err = b.applyControl(s, &j, name == "/new"); err != nil {
+			b.emitLog(LogEvent{Source: "command", Level: "error", Session: m.Key(), TaskID: id, Title: "执行指令 " + name + " 失败", Detail: err.Error(), Meta: map[string]any{"user": m.Name}})
 			return err
 		}
 	}
@@ -239,6 +251,13 @@ func (b *Bot) runSession(s *session) {
 			if busy != nil {
 				b.send(s, *busy, "当前会话繁忙，部分消息已拒绝，请稍后重试", nil)
 			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(30 * time.Second)
 		case <-timer.C:
 			b.mu.Lock()
 			if len(s.queue) == 0 && !s.running {
@@ -389,27 +408,15 @@ func (b *Bot) runJob(s *session, j job) {
 		return
 	}
 
+	name, arg := command(j.incoming.Text)
 	if j.feedback != "" {
 		var cause error
 		if !j.control {
 			cause = fmt.Errorf("%s", j.feedback)
+		} else {
+			b.emitLog(LogEvent{Source: "command", Session: j.incoming.Key(), TaskID: j.taskID, Title: "执行指令 " + name, Detail: j.feedback, Meta: map[string]any{"user": j.incoming.Name}})
 		}
 		b.record(b.store.Status(j.taskID, feedbackStatus(j.control), cause, false), j.taskID)
-		b.send(s, j, j.feedback, nil)
-		return
-	}
-	name, arg := command(j.incoming.Text)
-	if name == "/stop" || name == "/new" {
-		b.mu.Lock()
-		err := b.applyControl(s, &j, name == "/new")
-		b.mu.Unlock()
-		if err != nil {
-			b.emitLog(LogEvent{Source: "command", Level: "error", Session: j.incoming.Key(), TaskID: j.taskID, Title: "执行指令 " + name + " 失败", Detail: err.Error(), Meta: map[string]any{"user": j.incoming.Name}})
-			b.record(b.store.Status(j.taskID, "failed", err, false), j.taskID)
-			return
-		}
-		b.emitLog(LogEvent{Source: "command", Session: j.incoming.Key(), TaskID: j.taskID, Title: "执行指令 " + name, Detail: j.feedback, Meta: map[string]any{"user": j.incoming.Name}})
-		b.record(b.store.Status(j.taskID, "completed", nil, false), j.taskID)
 		b.send(s, j, j.feedback, nil)
 		return
 	}
@@ -430,7 +437,7 @@ func (b *Bot) runJob(s *session, j job) {
 		}
 		b.emitLog(LogEvent{Source: "command", Level: level, Session: j.incoming.Key(), TaskID: j.taskID, Title: "执行指令 /meme " + arg, Detail: text, Meta: map[string]any{"user": j.incoming.Name}})
 		b.record(b.store.Status(j.taskID, "completed", nil, false), j.taskID)
-		b.send(s, j, text, nil)
+		b.sendTextChunked(s, j, text)
 		return
 	}
 	if name == "/provider" {
@@ -442,13 +449,8 @@ func (b *Bot) runJob(s *session, j job) {
 			text = "供应商操作失败，请检查配置和运行日志"
 		}
 		b.emitLog(LogEvent{Source: "command", Level: level, Session: j.incoming.Key(), TaskID: j.taskID, Title: "执行指令 /provider " + arg, Detail: text, Meta: map[string]any{"user": j.incoming.Name, "changed": changed}})
-		if changed {
-			b.mu.Lock()
-			preset = s.preset
-			b.mu.Unlock()
-		}
 		b.record(b.store.Status(j.taskID, "completed", nil, false), j.taskID)
-		b.send(s, j, text, nil)
+		b.sendTextChunked(s, j, text)
 		return
 	}
 
@@ -553,27 +555,9 @@ func (b *Bot) runJob(s *session, j job) {
 		return
 	}
 	b.emitLog(LogEvent{Source: "task", Session: j.incoming.Key(), TaskID: j.taskID, Title: "任务完成", Detail: text, Meta: map[string]any{"model": p.Provider + "/" + p.Model, "attachments": len(attachments)}})
-	chunkSize := b.cfg.Limits.ReplyChunkChars
-	if chunkSize <= 0 {
-		chunkSize = 500
-	}
-	chunks := splitText(CleanMarkdown(text), chunkSize)
-	firstMsgID := ""
-	for i, chunk := range chunks {
-		if i > 0 {
-			select {
-			case <-time.After(300 * time.Millisecond):
-			case <-b.ctx.Done():
-				return
-			}
-		}
-		msgID, ok := b.sendWithID(s, j, chunk, nil)
-		if !ok {
-			return
-		}
-		if firstMsgID == "" && msgID != "" {
-			firstMsgID = msgID
-		}
+	firstMsgID, ok := b.sendTextChunked(s, j, CleanMarkdown(text))
+	if !ok {
+		return
 	}
 	for _, attachment := range attachments {
 		msgID, ok := b.sendWithID(s, j, "", &attachment)
@@ -585,6 +569,32 @@ func (b *Bot) runJob(s *session, j job) {
 		}
 	}
 	b.recordTaskReplyToSocial(j.incoming, j.generation, text, attachments, firstMsgID)
+}
+
+func (b *Bot) sendTextChunked(s *session, j job, text string) (string, bool) {
+	chunkSize := b.configSnapshot().Limits.ReplyChunkChars
+	if chunkSize <= 0 {
+		chunkSize = 500
+	}
+	chunks := splitText(text, chunkSize)
+	firstMsgID := ""
+	for i, chunk := range chunks {
+		if i > 0 {
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-b.ctx.Done():
+				return firstMsgID, false
+			}
+		}
+		msgID, ok := b.sendWithID(s, j, chunk, nil)
+		if !ok {
+			return firstMsgID, false
+		}
+		if firstMsgID == "" && msgID != "" {
+			firstMsgID = msgID
+		}
+	}
+	return firstMsgID, true
 }
 func splitText(text string, size int) []string {
 	runes := []rune(strings.TrimSpace(text))
@@ -713,8 +723,13 @@ func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg stri
 		if err != nil {
 			return "", false, err
 		}
+		active := make(map[string]bool, len(names))
+		for _, name := range names {
+			active[name] = true
+		}
 		total := 0
 		var failures []string
+		refreshedProviders := make(map[string]ProviderConfig, len(names))
 		for _, name := range names {
 			refreshCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			_, refreshErr := cfg.RefreshProvider(refreshCtx, name, b.agent.HTTP)
@@ -723,11 +738,12 @@ func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg stri
 				failures = append(failures, name+": "+refreshErr.Error())
 				continue
 			}
-			models, presets, loadErr := cfg.LoadCachedProvider(name)
+			provCfg, models, presets, loadErr := cfg.LoadCachedProviderConfig(name)
 			if loadErr != nil {
 				failures = append(failures, name+": "+loadErr.Error())
 				continue
 			}
+			refreshedProviders[name] = provCfg
 			b.mu.Lock()
 			for id, m := range b.cfg.Models {
 				if m.Provider == name {
@@ -743,19 +759,50 @@ func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg stri
 			total += len(models)
 		}
 		b.mu.Lock()
-		b.cfg.DefaultModelID = chooseDefaultModel(b.cfg.Models, b.cfg.Default.Chat)
-		if _, available := b.cfg.Presets[s.preset]; !available && b.cfg.DefaultModelID != "" {
-			if err = b.store.SetPreset(s.key, b.cfg.DefaultModelID); err == nil {
-				s.preset = b.cfg.DefaultModelID
+		newProviders := make(map[string]ProviderConfig, len(b.cfg.ChatProviders)+len(refreshedProviders))
+		for k, v := range b.cfg.ChatProviders {
+			if active[k] {
+				newProviders[k] = v
 			}
 		}
+		for k, v := range refreshedProviders {
+			newProviders[k] = v
+		}
+		b.cfg.ChatProviders = newProviders
+		for id, m := range b.cfg.Models {
+			if !active[m.Provider] {
+				delete(b.cfg.Models, id)
+				delete(b.cfg.Presets, id)
+			}
+		}
+		b.cfg.DefaultModelID = chooseDefaultModel(b.cfg.Models, b.cfg.Default.Chat)
+		needSetPreset := ""
+		if _, available := b.cfg.Presets[s.preset]; !available && b.cfg.DefaultModelID != "" {
+			needSetPreset = b.cfg.DefaultModelID
+		}
 		chosen := s.preset
-		if b.cfg.Directory != "" {
-			if writeErr := writeListedModelsYAML(filepath.Join(b.cfg.Directory, "listed_models.yaml"), b.cfg.Models); writeErr != nil {
-				failures = append(failures, "listed_models.yaml: "+writeErr.Error())
+		dir := b.cfg.Directory
+		var modelsCopy map[string]ModelInfo
+		if dir != "" {
+			modelsCopy = make(map[string]ModelInfo, len(b.cfg.Models))
+			for id, m := range b.cfg.Models {
+				modelsCopy[id] = m
 			}
 		}
 		b.mu.Unlock()
+		if needSetPreset != "" {
+			if err = b.store.SetPreset(s.key, needSetPreset); err == nil {
+				b.mu.Lock()
+				s.preset = needSetPreset
+				chosen = s.preset
+				b.mu.Unlock()
+			}
+		}
+		if dir != "" {
+			if writeErr := writeListedModelsYAML(filepath.Join(dir, "listed_models.yaml"), modelsCopy); writeErr != nil {
+				failures = append(failures, "listed_models.yaml: "+writeErr.Error())
+			}
+		}
 		summary := fmt.Sprintf("已缓存 %d 个模型。", total)
 		if chosen != "" {
 			summary += fmt.Sprintf("\n当前可用模型：%s。", chosen)
@@ -822,7 +869,7 @@ func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg stri
 		}
 		lines = append(lines, fmt.Sprintf("%s %d  %s", marker, i+1, model.Name))
 	}
-	lines = append(lines, "使用 /provider <ID> 切换。使用 /provider refresh 更新缓存。")
+	lines = append(lines, "使用 /provider <序号|ID> 切换。使用 /provider refresh 更新缓存。")
 	return strings.Join(lines, "\n"), false, nil
 }
 
@@ -842,63 +889,4 @@ func helpText() string {
 
 func isCommand(name string) bool {
 	return name == "/help" || name == "/provider" || name == "/stop" || name == "/new" || name == "/meme"
-}
-
-func providerDisplayModels(all map[string]ModelInfo) []ModelInfo {
-	byProvider := make(map[string][]ModelInfo)
-	for _, m := range all {
-		byProvider[m.Provider] = append(byProvider[m.Provider], m)
-	}
-	providers := make([]string, 0, len(byProvider))
-	for p := range byProvider {
-		providers = append(providers, p)
-	}
-	sort.Strings(providers)
-
-	var result []ModelInfo
-	for _, provider := range providers {
-		models := byProvider[provider]
-		sort.Slice(models, func(i, j int) bool {
-			return models[i].Name > models[j].Name
-		})
-		picked := filterProviderModels(provider, models)
-		if len(picked) > 6 {
-			picked = picked[:6]
-		}
-		result = append(result, picked...)
-	}
-	return result
-}
-
-func filterProviderModels(provider string, sortedDesc []ModelInfo) []ModelInfo {
-	if kw := lastSegment(provider, "-"); kw != "" {
-		if matched := matchModels(sortedDesc, kw); len(matched) > 0 {
-			return matched
-		}
-	}
-	if kw := lastSegment(provider, "_"); kw != "" {
-		if matched := matchModels(sortedDesc, kw); len(matched) > 0 {
-			return matched
-		}
-	}
-	return sortedDesc
-}
-
-func lastSegment(s, sep string) string {
-	i := strings.LastIndex(s, sep)
-	if i < 0 || i+1 >= len(s) {
-		return ""
-	}
-	return s[i+1:]
-}
-
-func matchModels(models []ModelInfo, keyword string) []ModelInfo {
-	kw := strings.ToLower(keyword)
-	var matched []ModelInfo
-	for _, m := range models {
-		if strings.Contains(strings.ToLower(m.Name), kw) {
-			matched = append(matched, m)
-		}
-	}
-	return matched
 }

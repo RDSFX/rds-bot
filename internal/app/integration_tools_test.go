@@ -6,18 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"image"
-	"image/color"
-	_ "image/jpeg"
-	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -91,19 +85,12 @@ func TestLocalTools(t *testing.T) {
 	c := testConfig()
 	c.DataDir = t.TempDir()
 	c.Tools.HostTools = true
-	c.Tools.SkillsDir, _ = filepath.Abs("../../skills")
 	r := NewRegistry()
 	if err := RegisterConfiguredTools(r, c); err != nil {
 		t.Fatal(err)
 	}
 	task := &toolTask{}
 	ctx := context.WithValue(t.Context(), taskKey{}, task)
-	for _, name := range []string{"tea-master", "image-create-support", "amap-usage", "bili-video-reader"} {
-		result, err := invoke(ctx, r, "read_skill", fmt.Sprintf(`{"name":%q}`, name))
-		if err != nil || !strings.Contains(result.Content, name) {
-			t.Fatal(name, err)
-		}
-	}
 	result, err := invoke(ctx, r, "write_file", `{"path":"sub/test.txt","content":"中文","attach":true}`)
 	if err != nil || len(result.Attachments) != 1 {
 		t.Fatal(result, err)
@@ -126,283 +113,6 @@ func TestQQMarkdown(t *testing.T) {
 	if got := CleanMarkdown(text); got != "标题\n文档 (https://example.com/a__b__c)\n**literal**" {
 		t.Fatal(got)
 	}
-}
-
-func TestSkillEntrypoints(t *testing.T) {
-	c := testConfig()
-	c.DataDir = t.TempDir()
-	c.Tools.GenerationProvider = "demo"
-	c.ImageProviders = map[string]ImageProviderConfig{"demo": {ProviderConfig: ProviderConfig{BaseURL: "https://example.invalid", APIKey: "demo"}, Model: "image"}}
-	c.Tools.HostTools = true
-	c.Tools.SkillsDir, _ = filepath.Abs("../../skills")
-	if _, err := exec.LookPath(skillPython(c.Tools.SkillsDir)); err != nil {
-		t.Skip("Python unavailable")
-	}
-	r := NewRegistry()
-	if err := RegisterConfiguredTools(r, c); err != nil {
-		t.Fatal(err)
-	}
-	task := &toolTask{}
-	ctx := context.WithValue(t.Context(), taskKey{}, task)
-	for _, name := range []string{"tea-master", "image-create-support", "amap-usage", "bili-video-reader"} {
-		arg := "--help"
-		if name == "tea-master" {
-			arg = "brands"
-		}
-		res, err := invoke(ctx, r, "run_command", fmt.Sprintf(`{"skill":%q,"args":[%q]}`, name, arg))
-		if err != nil || res.Content == "" {
-			t.Error(name, err)
-		}
-		if name == "tea-master" && !strings.Contains(res.Content, "喜茶") {
-			t.Error(res.Content)
-		}
-	}
-}
-
-func TestImageSkillLocalServer(t *testing.T) {
-	c := testConfig()
-	c.DataDir = t.TempDir()
-	c.Tools.HostTools = true
-	c.Tools.SkillsDir, _ = filepath.Abs("../../skills")
-	if _, err := exec.LookPath(skillPython(c.Tools.SkillsDir)); err != nil {
-		t.Skip("Python unavailable")
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/images/generations" || r.Header.Get("Authorization") != "Bearer example" {
-			t.Error(r.URL.Path)
-		}
-		fmt.Fprint(w, `{"data":[{"b64_json":"iVBORw0KGgo="}]}`)
-	}))
-	defer server.Close()
-	c.Tools.GenerationProvider = "gen"
-	c.ImageProviders = map[string]ImageProviderConfig{"gen": {ProviderConfig: ProviderConfig{BaseURL: server.URL, APIKey: "example"}, Model: "image"}}
-	r := NewRegistry()
-	if err := RegisterConfiguredTools(r, c); err != nil {
-		t.Fatal(err)
-	}
-	task := &toolTask{}
-	ctx := context.WithValue(t.Context(), taskKey{}, task)
-	out, err := invoke(ctx, r, "run_command", `{"skill":"image-create-support","args":["generate","--prompt","蓝色"]}`)
-	if err != nil || len(out.Attachments) != 1 || out.Attachments[0].Type != "image" {
-		t.Fatal(out, err)
-	}
-}
-
-func makeTestPNG(t *testing.T, w, h int) []byte {
-	t.Helper()
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.SetRGBA(x, y, color.RGBA{R: uint8((x * 3) % 256), G: uint8((y * 5) % 256), B: uint8((x + y) % 256), A: 255})
-		}
-	}
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
-func TestImageSkillRetry524Shrink(t *testing.T) {
-	c := testConfig()
-	c.DataDir = t.TempDir()
-	c.Tools.HostTools = true
-	c.Tools.SkillsDir, _ = filepath.Abs("../../skills")
-	py := skillPython(c.Tools.SkillsDir)
-	if _, err := exec.LookPath(py); err != nil {
-		t.Skip("Python unavailable")
-	}
-	hasPillow := exec.Command(py, "-c", "import PIL").Run() == nil
-
-	smallPNG := base64.StdEncoding.EncodeToString(makeTestPNG(t, 16, 16))
-	largePNG := makeTestPNG(t, 1024, 768)
-
-	var hits atomic.Int32
-	var firstBytes int
-	var secondW, secondH, secondBytes int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/images/edits" {
-			t.Errorf("unexpected path: %s", r.URL.Path)
-			w.WriteHeader(404)
-			return
-		}
-		file, _, err := r.FormFile("image[]")
-		if err != nil {
-			t.Errorf("missing image[]: %v", err)
-			w.WriteHeader(400)
-			return
-		}
-		data, err := io.ReadAll(file)
-		file.Close()
-		if err != nil {
-			t.Errorf("read upload: %v", err)
-			w.WriteHeader(500)
-			return
-		}
-		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-		if err != nil {
-			t.Errorf("decode uploaded image: %v", err)
-			w.WriteHeader(400)
-			return
-		}
-		n := hits.Add(1)
-		if n == 1 {
-			firstBytes = len(data)
-			if cfg.Width != 1024 || cfg.Height != 768 {
-				t.Errorf("expected original 1024x768, got %dx%d", cfg.Width, cfg.Height)
-			}
-			w.WriteHeader(524)
-			fmt.Fprint(w, `{"title":"Error 524: A timeout occurred","status":524}`)
-			return
-		}
-		secondW, secondH, secondBytes = cfg.Width, cfg.Height, len(data)
-		fmt.Fprintf(w, `{"data":[{"b64_json":%q}]}`, smallPNG)
-	}))
-	defer server.Close()
-
-	c.Tools.GenerationProvider = "gen"
-	c.ImageProviders = map[string]ImageProviderConfig{"gen": {ProviderConfig: ProviderConfig{BaseURL: server.URL, APIKey: "example"}, Model: "image"}}
-	r := NewRegistry()
-	if err := RegisterConfiguredTools(r, c); err != nil {
-		t.Fatal(err)
-	}
-	task := &toolTask{images: []string{"data:image/png;base64," + base64.StdEncoding.EncodeToString(largePNG)}}
-	ctx := context.WithValue(t.Context(), taskKey{}, task)
-	out, err := invoke(ctx, r, "run_command", `{"skill":"image-create-support","args":["generate","--prompt","换背景","--image","input-1.png"]}`)
-	if err != nil {
-		t.Fatalf("expected retry success, got error: %v", err)
-	}
-	if hits.Load() != 2 || len(out.Attachments) != 1 || out.Attachments[0].Type != "image" {
-		t.Fatalf("hits=%d attachments=%+v content=%s", hits.Load(), out.Attachments, out.Content)
-	}
-	var payload struct {
-		OK       bool `json:"ok"`
-		Attempts int  `json:"attempts"`
-		Shrunk   bool `json:"shrunk"`
-	}
-	if err := json.Unmarshal([]byte(out.Content), &payload); err != nil {
-		t.Fatalf("invalid json output: %v (%s)", err, out.Content)
-	}
-	if !payload.OK || payload.Attempts != 2 {
-		t.Fatalf("unexpected payload: %+v", payload)
-	}
-	if hasPillow {
-		if !payload.Shrunk || max(secondW, secondH) > 512 || secondBytes >= firstBytes {
-			t.Fatalf("expected shrunk retry <=512px and smaller bytes: shrunk=%v dims=%dx%d bytes=%d->%d", payload.Shrunk, secondW, secondH, firstBytes, secondBytes)
-		}
-	}
-}
-
-func TestImageSkillRetry524AndNonRetryable(t *testing.T) {
-	c := testConfig()
-	c.DataDir = t.TempDir()
-	c.Tools.HostTools = true
-	c.Tools.SkillsDir, _ = filepath.Abs("../../skills")
-	if _, err := exec.LookPath(skillPython(c.Tools.SkillsDir)); err != nil {
-		t.Skip("Python unavailable")
-	}
-	smallPNG := base64.StdEncoding.EncodeToString(makeTestPNG(t, 8, 8))
-
-	t.Run("generations_retry_524", func(t *testing.T) {
-		var hits atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if hits.Add(1) == 1 {
-				w.WriteHeader(524)
-				fmt.Fprint(w, `{"status":524}`)
-				return
-			}
-			fmt.Fprintf(w, `{"data":[{"b64_json":%q}]}`, smallPNG)
-		}))
-		defer server.Close()
-		cfg := c
-		cfg.DataDir = t.TempDir()
-		cfg.Tools.GenerationProvider = "gen"
-		cfg.ImageProviders = map[string]ImageProviderConfig{"gen": {ProviderConfig: ProviderConfig{BaseURL: server.URL, APIKey: "example"}, Model: "image"}}
-		r := NewRegistry()
-		if err := RegisterConfiguredTools(r, cfg); err != nil {
-			t.Fatal(err)
-		}
-		ctx := context.WithValue(t.Context(), taskKey{}, &toolTask{})
-		out, err := invoke(ctx, r, "run_command", `{"skill":"image-create-support","args":["generate","--prompt","红苹果"]}`)
-		if err != nil || hits.Load() != 2 || len(out.Attachments) != 1 {
-			t.Fatalf("hits=%d err=%v out=%+v", hits.Load(), err, out)
-		}
-	})
-
-	t.Run("exhausted_524", func(t *testing.T) {
-		var hits atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			w.WriteHeader(524)
-			fmt.Fprint(w, `{"status":524}`)
-		}))
-		defer server.Close()
-		cfg := c
-		cfg.DataDir = t.TempDir()
-		cfg.Tools.GenerationProvider = "gen"
-		cfg.ImageProviders = map[string]ImageProviderConfig{"gen": {ProviderConfig: ProviderConfig{BaseURL: server.URL, APIKey: "example"}, Model: "image"}}
-		r := NewRegistry()
-		if err := RegisterConfiguredTools(r, cfg); err != nil {
-			t.Fatal(err)
-		}
-		ctx := context.WithValue(t.Context(), taskKey{}, &toolTask{})
-		_, err := invoke(ctx, r, "run_command", `{"skill":"image-create-support","args":["generate","--prompt","红苹果","--retries","1"]}`)
-		if err == nil || hits.Load() != 2 || !strings.Contains(err.Error(), "524") || !strings.Contains(err.Error(), "重试 1 次") {
-			t.Fatalf("expected 524 after 2 attempts, hits=%d err=%v", hits.Load(), err)
-		}
-	})
-
-	t.Run("no_retry_on_400", func(t *testing.T) {
-		var hits atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			w.WriteHeader(400)
-			fmt.Fprint(w, `{"error":"bad request"}`)
-		}))
-		defer server.Close()
-		cfg := c
-		cfg.DataDir = t.TempDir()
-		cfg.Tools.GenerationProvider = "gen"
-		cfg.ImageProviders = map[string]ImageProviderConfig{"gen": {ProviderConfig: ProviderConfig{BaseURL: server.URL, APIKey: "example"}, Model: "image"}}
-		r := NewRegistry()
-		if err := RegisterConfiguredTools(r, cfg); err != nil {
-			t.Fatal(err)
-		}
-		ctx := context.WithValue(t.Context(), taskKey{}, &toolTask{})
-		_, err := invoke(ctx, r, "run_command", `{"skill":"image-create-support","args":["generate","--prompt","红苹果"]}`)
-		if err == nil || hits.Load() != 1 || !strings.Contains(err.Error(), "400") {
-			t.Fatalf("expected immediate 400 without retry, hits=%d err=%v", hits.Load(), err)
-		}
-	})
-
-	t.Run("no_retry_on_client_timeout", func(t *testing.T) {
-		var hits atomic.Int32
-		done := make(chan struct{})
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
-			select {
-			case <-time.After(3 * time.Second):
-			case <-done:
-			}
-		}))
-		defer func() {
-			close(done)
-			server.Close()
-		}()
-		cfg := c
-		cfg.DataDir = t.TempDir()
-		cfg.Tools.GenerationProvider = "gen"
-		cfg.ImageProviders = map[string]ImageProviderConfig{"gen": {ProviderConfig: ProviderConfig{BaseURL: server.URL, APIKey: "example"}, Model: "image"}}
-		r := NewRegistry()
-		if err := RegisterConfiguredTools(r, cfg); err != nil {
-			t.Fatal(err)
-		}
-		ctx := context.WithValue(t.Context(), taskKey{}, &toolTask{})
-		_, err := invoke(ctx, r, "run_command", `{"skill":"image-create-support","args":["generate","--prompt","红苹果","--timeout","1","--retries","2"]}`)
-		if err == nil || hits.Load() != 1 {
-			t.Fatalf("expected immediate failure without retry on client timeout, hits=%d err=%v", hits.Load(), err)
-		}
-	})
 }
 
 func TestToolRoundTripCleanup(t *testing.T) {

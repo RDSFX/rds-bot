@@ -389,6 +389,7 @@ func (v InteractionConfig) decideWithHooks(ctx context.Context, client ModelClie
 	var m Message
 	var err error
 	var decisionCall *ToolCall
+	lookupNudged := false
 	plainTextNudged := false
 	var attachments []Attachment
 	seenAttachments := map[string]bool{}
@@ -449,12 +450,16 @@ func (v InteractionConfig) decideWithHooks(ctx context.Context, client ModelClie
 			return socialDecision{errDetail: err.Error()}, "model_error"
 		}
 		if len(m.ToolCalls) == 0 {
-			if !lookedUp && step == 0 {
-				if strings.TrimSpace(textContent(m.Content)) != "" {
-					messages = append(messages, m)
+			if !lookedUp {
+				if step < maxSteps && !lookupNudged {
+					lookupNudged = true
+					if strings.TrimSpace(textContent(m.Content)) != "" {
+						messages = append(messages, m)
+					}
+					messages = append(messages, Message{Role: "user", Content: "系统提示：当前消息未命中本地梗库，请勿直接输出决策，必须先调用 moegirl_search、web_search 或 read_skill 查询后再决策。"})
+					continue
 				}
-				messages = append(messages, Message{Role: "user", Content: "系统提示：当前消息未命中本地梗库，请勿直接输出决策，必须先调用 moegirl_search、web_search 或 read_skill 查询后再决策。"})
-				continue
+				break
 			}
 			if step < maxSteps && !plainTextNudged && !looksLikeDecisionJSON(textContent(m.Content)) {
 				plainTextNudged = true

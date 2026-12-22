@@ -110,14 +110,26 @@ func userMessage(m Incoming) Message {
 	return Message{Role: "user", Content: parts}
 }
 func clip(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
-	end := maxBytes
+	const suffix = "\n[内容已截取]"
+	limit := maxBytes - len(suffix)
+	if limit <= 0 {
+		end := maxBytes
+		for end > 0 && (s[end]&0xc0) == 0x80 {
+			end--
+		}
+		return s[:end]
+	}
+	end := limit
 	for end > 0 && (s[end]&0xc0) == 0x80 {
 		end--
 	}
-	return s[:end] + "\n[内容已截取]"
+	return s[:end] + suffix
 }
 func command(text string) (string, string) {
 	fields := strings.Fields(text)

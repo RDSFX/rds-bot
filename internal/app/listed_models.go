@@ -99,7 +99,7 @@ func displayModelsFromConfig(c Config) ([]ModelInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		if found {
+		if found && len(result) > 0 {
 			return result, nil
 		}
 	}

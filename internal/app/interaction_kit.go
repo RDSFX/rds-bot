@@ -264,7 +264,24 @@ func mergeMemes(path string, ops []memeOp, maxCount int) (added, updated, delete
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return 0, 0, 0, err
 	}
-	if err := os.WriteFile(path, append(out, '\n'), 0644); err != nil {
+	temp, err := os.CreateTemp(filepath.Dir(path), "memes-*.tmp")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	tempName := temp.Name()
+	defer os.Remove(tempName)
+	if _, err := temp.Write(append(out, '\n')); err != nil {
+		temp.Close()
+		return 0, 0, 0, err
+	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return 0, 0, 0, err
+	}
+	if err := temp.Close(); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := replaceCacheFile(tempName, path); err != nil {
 		return 0, 0, 0, err
 	}
 	return added, updated, deleted, nil
@@ -359,6 +376,9 @@ func (b *Bot) runNightlyReviewLoop() {
 }
 
 func (b *Bot) runNightlyReviewOnce(ctx context.Context) {
+	if b.agent == nil || b.agent.Model == nil {
+		return
+	}
 	v := b.cfg.Interaction
 	if !v.Enabled || v.reviewPromptPath == "" || v.memesPath == "" {
 		return
@@ -373,6 +393,14 @@ func (b *Bot) runNightlyReviewOnce(ctx context.Context) {
 	}
 
 	b.mu.Lock()
+	p := v.preset
+	if p.Model == "" {
+		p = b.cfg.Presets[b.cfg.DefaultModelID]
+	}
+	if p.Model == "" || len(b.dailySocialLogs) == 0 {
+		b.mu.Unlock()
+		return
+	}
 	snapshot := make(map[string][]string, len(b.dailySocialLogs))
 	for k, lines := range b.dailySocialLogs {
 		if len(lines) > 0 {
@@ -380,19 +408,29 @@ func (b *Bot) runNightlyReviewOnce(ctx context.Context) {
 		}
 	}
 	b.dailySocialLogs = make(map[string][]string)
-	p := v.preset
-	if p.Model == "" {
-		p = b.cfg.Presets[b.cfg.DefaultModelID]
-	}
 	b.mu.Unlock()
 
-	if len(snapshot) == 0 || p.Model == "" {
+	if len(snapshot) == 0 {
 		return
+	}
+
+	restoreLogs := func(sessionKey string, failed []string) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.dailySocialLogs == nil {
+			b.dailySocialLogs = make(map[string][]string)
+		}
+		combined := append(append([]string(nil), failed...), b.dailySocialLogs[sessionKey]...)
+		if len(combined) > maxDailySocialLogs {
+			combined = combined[len(combined)-maxDailySocialLogs:]
+		}
+		b.dailySocialLogs[sessionKey] = combined
 	}
 
 	for sessionKey, lines := range snapshot {
 		if ctx.Err() != nil {
-			return
+			restoreLogs(sessionKey, lines)
+			continue
 		}
 		memesJSON := loadMemesText(v.memesPath)
 		content := strings.ReplaceAll(promptTpl, "{{EXISTING_MEMES_JSON}}", memesJSON)
@@ -402,18 +440,21 @@ func (b *Bot) runNightlyReviewOnce(ctx context.Context) {
 		resp, err := b.agent.Model.Complete(callCtx, p, []Message{{Role: "user", Content: content}}, []ToolDefinition{nightlyReviewTool()})
 		cancel()
 		if err != nil {
+			restoreLogs(sessionKey, lines)
 			b.logger.Warn("夜间梗库复盘请求失败", "session", sessionKey, "error", err)
 			b.emitLog(LogEvent{Source: "social", Level: "error", Session: sessionKey, Title: "夜间梗库复盘失败", Detail: err.Error(), Meta: map[string]any{"model": p.Provider + "/" + p.Model}})
 			continue
 		}
 		ops, raw, err := parseNightlyReviewOps(resp)
 		if err != nil {
+			restoreLogs(sessionKey, lines)
 			b.logger.Warn("夜间梗库复盘 JSON 解析失败", "session", sessionKey, "error", err)
 			b.emitLog(LogEvent{Source: "social", Level: "error", Session: sessionKey, Title: "夜间梗库复盘解析失败", Detail: raw, Meta: map[string]any{"model": p.Provider + "/" + p.Model}})
 			continue
 		}
 		added, updated, deleted, err := mergeMemes(v.memesPath, ops, maxMemeEntries)
 		if err != nil {
+			restoreLogs(sessionKey, lines)
 			b.logger.Warn("夜间梗库写入失败", "session", sessionKey, "error", err)
 			b.emitLog(LogEvent{Source: "social", Level: "error", Session: sessionKey, Title: "夜间梗库写入失败", Detail: err.Error()})
 			continue
