@@ -541,6 +541,7 @@ func formatCardSegment(part segment) string {
 			stringField(part.Data, "content"),
 			"",
 			"",
+			"",
 			collectHTTPURLs(stringField(part.Data, "url")),
 		)
 	case "music":
@@ -548,6 +549,7 @@ func formatCardSegment(part segment) string {
 			stringField(part.Data, "type"),
 			stringField(part.Data, "title"),
 			stringField(part.Data, "content"),
+			"",
 			"",
 			"",
 			collectHTTPURLs(stringField(part.Data, "url"), stringField(part.Data, "audio")),
@@ -562,7 +564,7 @@ func formatCardSegment(part segment) string {
 		title := firstSubmatch(xmlTitleRe, unescaped)
 		summary := firstSubmatch(xmlSummaryRe, unescaped)
 		link := firstSubmatch(xmlAttrURLRe, unescaped)
-		return buildCardText("[卡片分享]", "", title, summary, "", brief, collectHTTPURLs(link))
+		return buildCardText("[卡片分享]", "", title, summary, "", "", brief, collectHTTPURLs(link))
 	case "mface":
 		summary := strings.TrimSpace(stringField(part.Data, "summary"))
 		if summary == "" {
@@ -600,7 +602,7 @@ func formatJSONCard(raw any) string {
 	prompt := stringField(root, "prompt")
 	topDesc := stringField(root, "desc")
 
-	var source, title, desc, author string
+	var source, title, desc, author, sharer string
 	var urls []string
 	if meta, ok := root["meta"].(map[string]any); ok {
 		keys := make([]string, 0, len(meta))
@@ -633,11 +635,12 @@ func formatJSONCard(raw any) string {
 				}
 			}
 			if author == "" {
+				author = stringField(obj, "author")
+			}
+			// QQ miniapp detail_1 host.nick is the QQ user who shared the card, not the content author.
+			if sharer == "" {
 				if host, ok := obj["host"].(map[string]any); ok {
-					author = stringField(host, "nick")
-				}
-				if author == "" {
-					author = stringField(obj, "author")
+					sharer = stringField(host, "nick")
 				}
 			}
 			urls = append(urls, collectHTTPURLs(
@@ -653,10 +656,10 @@ func formatJSONCard(raw any) string {
 	if desc == "" && topDesc != "" && topDesc != title && topDesc != source {
 		desc = topDesc
 	}
-	return buildCardText("[卡片分享]", source, title, desc, author, prompt, collectHTTPURLs(urls...))
+	return buildCardText("[卡片分享]", source, title, desc, author, sharer, prompt, collectHTTPURLs(urls...))
 }
 
-func buildCardText(header, source, title, desc, author, prompt string, urls []string) string {
+func buildCardText(header, source, title, desc, author, sharer, prompt string, urls []string) string {
 	var lines []string
 	if source != "" {
 		lines = append(lines, "来源: "+source)
@@ -669,6 +672,9 @@ func buildCardText(header, source, title, desc, author, prompt string, urls []st
 	}
 	if author != "" {
 		lines = append(lines, "作者: "+author)
+	}
+	if sharer != "" {
+		lines = append(lines, "分享者: "+sharer)
 	}
 	if prompt != "" && !strings.Contains(title, prompt) && !strings.Contains(desc, prompt) && (title == "" || !strings.Contains(prompt, title)) {
 		lines = append(lines, "摘要: "+prompt)

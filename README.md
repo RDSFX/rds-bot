@@ -111,7 +111,7 @@ go run ./cmd/bot -config .config
 | `list_dir` / `read_file` / `write_file` | `file_tools` | 在本轮临时任务目录内读写文件（`write_file` 可设 `attach: true` 作为附件发送） |
 | `attach_file` | `attach_file` | 将当前任务目录内已存在的图片或文件（如技能 `assets/` 资源）作为附件发送（自动去重、最多 8 个，支持纯附件回复） |
 | `run_command` | `run_skill` / `shell` | `run_skill: true` 允许执行已登记或自动发现的 Python 技能脚本；`shell: true` 额外开放 `command` 执行受独立 ≤45 秒超时保护的 PowerShell / sh 命令 |
-| `submit_decision` | `decision_mode` | 决策模式内置工具，提交 `silent` / `wait` / `say` 决策 |
+| `submit_decision` | `decision_mode` | 决策模式内置工具，提交 `silent` / `wait` / `say` 决策（`target` 兼容整数与数字字符串） |
 
 - **`web_provider`**：在 `tools.json` 引用 `.provider/.chat/` 下的官方 DeepSeek 渠道（如 `o_deepseek`），供 `web_search`、`web_fetch` 与语音转写共用地址与密钥轮询（单次超时 30 秒，留空则全局关闭这三项）。
 - **技能与环境**：[skills/](skills/) 存放标准流程 skill，[.config/.skills/](.config/.skills/) 存放 skill 依赖配置（通过 `RDS_SKILLS_CONFIG` 传入脚本）；运行优先使用 `skills/.venv`，未创建时回退至系统 `python`。
@@ -122,7 +122,7 @@ go run ./cmd/bot -config .config
 ## 核心能力与数据
 
 - **会话与上下文**：同群共享会话并保留发言者身份，私聊独立；所有入站消息、模型回复与历史记录统一收纳于 `messages` 表（以 `route` 标识 `private` / `mention` / `ambient` 并记录目标 `agent`），直接回复模式按 `context_bytes` 从最近完整轮次向前裁剪，决策模式按同会话同代读取时间线，历史图片均替换为 `[历史图片]`。
-- **卡片与小程序解析**：入站消息与 `get_msg` 引用消息均支持解析 QQ 小程序 / Ark JSON 卡片（`json`）、链接分享（`share`）、音乐分享（`music`）、XML 卡片（`xml`）及商城表情（`mface`），提取来源、标题、简介、作者与跳转链接供所有 Agent 读取。
+- **卡片与小程序解析**：入站消息与 `get_msg` 引用消息均支持解析 QQ 小程序 / Ark JSON 卡片（`json`）、链接分享（`share`）、音乐分享（`music`）、XML 卡片（`xml`）及商城表情（`mface`），提取来源、标题、简介、作者、分享者（区分 `author` 与小程序 `host.nick`）与跳转链接供所有 Agent 读取。
 - **数据库**：PostgreSQL 统一采用 **9 张业务表**（统一 `messages`、`decisions`、`tool_calls` 与 `memes` 梗库表，均记录 `agent` 归属），表结构见[数据库结构](docs/数据库结构.md)，旧库无损升级脚本见 [deploy/migrate_v2_multi_agent.sql](deploy/migrate_v2_multi_agent.sql)（迁移后自动清理不再使用的旧表；预置梗库导入见 [deploy/seed_memes.sql](deploy/seed_memes.sql)），常用查询见[使用说明](docs/使用说明.md#4-常用只读查询)。
 
 ---

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -132,6 +133,36 @@ type socialLine struct {
 	New     bool   `json:"new,omitempty"`
 	id      string
 	at      time.Time
+}
+
+type flexInt int
+
+func (f *flexInt) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = 0
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(data, &n); err == nil {
+		*f = flexInt(n)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			*f = 0
+			return nil
+		}
+		v, err := strconv.Atoi(s)
+		if err != nil {
+			return fmt.Errorf("target 需要整数或数字字符串: %q", s)
+		}
+		*f = flexInt(v)
+		return nil
+	}
+	return fmt.Errorf("target 需要整数或数字字符串: %s", trimmed)
 }
 
 type socialDecision struct {
@@ -481,17 +512,25 @@ func (s AgentSpec) Decide(ctx context.Context, client ModelClient, p Preset, bat
 	} else {
 		payload = stripJSONFence(rawContent)
 	}
+	var raw struct {
+		Action string  `json:"action"`
+		Target flexInt `json:"target,omitempty"`
+		Text   string  `json:"text,omitempty"`
+	}
 	dec := json.NewDecoder(strings.NewReader(payload))
 	dec.DisallowUnknownFields()
-	var d socialDecision
-	d.toolCallIDs = toolCallIDs
-	if err := dec.Decode(&d); err != nil {
+	if err := dec.Decode(&raw); err != nil {
 		return socialDecision{errDetail: fmt.Sprintf("原因: JSON 解析失败 (%v)\n%s", err, rawContent), toolCallIDs: toolCallIDs}, "invalid"
 	}
 	if dec.Decode(new(any)) != io.EOF {
 		return socialDecision{errDetail: "原因: JSON 后存在多余内容\n" + rawContent, toolCallIDs: toolCallIDs}, "invalid"
 	}
-	d.Text = strings.TrimSpace(d.Text)
+	d := socialDecision{
+		Action:      raw.Action,
+		Target:      int(raw.Target),
+		Text:        strings.TrimSpace(raw.Text),
+		toolCallIDs: toolCallIDs,
+	}
 	invalidReason := "action 无效: " + d.Action
 	switch d.Action {
 	case "silent", "wait":

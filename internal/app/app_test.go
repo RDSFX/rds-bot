@@ -1007,15 +1007,32 @@ func TestInvalidProviderKeys(t *testing.T) {
 
 func TestParseOneBotCardSegmentsAndQuote(t *testing.T) {
 	// 1. QQ mini-program (detail_1, e.g. Bilibili)
-	biliJSON := `{"app":"com.tencent.miniapp_01","prompt":"[QQ小程序]深度解析DeepSeek","meta":{"detail_1":{"title":"哔哩哔哩","desc":"深度解析DeepSeek新架构","qqdocurl":"https://b23.tv/BV1xx411c7mD?p=1&amp;t=10","host":{"nick":"测试UP主"}}}}`
+	// 1. QQ mini-program (detail_1, e.g. Bilibili): host.nick is the QQ sharer, NOT the video author.
+	biliJSON := `{"app":"com.tencent.miniapp_01","prompt":"[QQ小程序]深度解析DeepSeek","meta":{"detail_1":{"title":"哔哩哔哩","desc":"深度解析DeepSeek新架构","qqdocurl":"https://b23.tv/BV1xx411c7mD?p=1&amp;t=10","host":{"uin":752272215,"nick":"Rudaosong"}}}}`
 	rawSegs, _ := json.Marshal([]segment{{Type: "json", Data: map[string]any{"data": biliJSON}}})
 	msg, err := parseOneBot(oneBotEvent{PostType: "message", MessageType: "group", SelfID: 1, MessageID: 100, UserID: 2, GroupID: 3, Message: rawSegs})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"[卡片分享]", "来源: 哔哩哔哩", "标题: 深度解析DeepSeek新架构", "作者: 测试UP主", "链接: https://b23.tv/BV1xx411c7mD?p=1&t=10"} {
+	for _, want := range []string{"[卡片分享]", "来源: 哔哩哔哩", "标题: 深度解析DeepSeek新架构", "分享者: Rudaosong", "链接: https://b23.tv/BV1xx411c7mD?p=1&t=10"} {
 		if !strings.Contains(msg.Text, want) {
 			t.Fatalf("miniapp card missing %q in:\n%s", want, msg.Text)
+		}
+	}
+	if strings.Contains(msg.Text, "作者: Rudaosong") {
+		t.Fatalf("miniapp host.nick must not be labeled as author:\n%s", msg.Text)
+	}
+
+	// 1b. JSON card with explicit author field keeps 作者 separately from 分享者
+	explicitAuthorJSON := `{"app":"com.tencent.structmsg","meta":{"news":{"tag":"专栏","title":"测试文章","author":"真实作者","host":{"nick":"转发群友"},"jumpUrl":"https://example.com/post"}}}`
+	rawAuthorSegs, _ := json.Marshal([]segment{{Type: "json", Data: map[string]any{"data": explicitAuthorJSON}}})
+	msgAuthor, err := parseOneBot(oneBotEvent{PostType: "message", MessageType: "group", SelfID: 1, MessageID: 1001, UserID: 2, GroupID: 3, Message: rawAuthorSegs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"来源: 专栏", "标题: 测试文章", "作者: 真实作者", "分享者: 转发群友", "链接: https://example.com/post"} {
+		if !strings.Contains(msgAuthor.Text, want) {
+			t.Fatalf("explicit author card missing %q in:\n%s", want, msgAuthor.Text)
 		}
 	}
 

@@ -348,6 +348,66 @@ func TestInteractionDecisionTool(t *testing.T) {
 			wantText:   "来了",
 		},
 		{
+			name: "say with string target",
+			calls: []ToolCall{{
+				ID:       "call_3b",
+				Type:     "function",
+				Function: FunctionCall{Name: socialDecisionToolName, Arguments: `{"action":"say","target":"1","text":"瞎猜的"}`},
+			}},
+			wantStatus: "ok",
+			wantAction: "say",
+			wantText:   "瞎猜的",
+		},
+		{
+			name: "say with padded string target",
+			calls: []ToolCall{{
+				ID:       "call_3c",
+				Type:     "function",
+				Function: FunctionCall{Name: socialDecisionToolName, Arguments: `{"action":"say","target":" 1 ","text":"也行"}`},
+			}},
+			wantStatus: "ok",
+			wantAction: "say",
+			wantText:   "也行",
+		},
+		{
+			name: "silent with empty string target",
+			calls: []ToolCall{{
+				ID:       "call_1b",
+				Type:     "function",
+				Function: FunctionCall{Name: socialDecisionToolName, Arguments: `{"action":"silent","target":""}`},
+			}},
+			wantStatus: "ok",
+			wantAction: "silent",
+		},
+		{
+			name: "silent with null target",
+			calls: []ToolCall{{
+				ID:       "call_1c",
+				Type:     "function",
+				Function: FunctionCall{Name: socialDecisionToolName, Arguments: `{"action":"silent","target":null}`},
+			}},
+			wantStatus: "ok",
+			wantAction: "silent",
+		},
+		{
+			name: "say with non-numeric string target",
+			calls: []ToolCall{{
+				ID:       "call_3d",
+				Type:     "function",
+				Function: FunctionCall{Name: socialDecisionToolName, Arguments: `{"action":"say","target":"abc","text":"不对"}`},
+			}},
+			wantStatus: "invalid",
+		},
+		{
+			name: "say with float target",
+			calls: []ToolCall{{
+				ID:       "call_3e",
+				Type:     "function",
+				Function: FunctionCall{Name: socialDecisionToolName, Arguments: `{"action":"say","target":1.5,"text":"不对"}`},
+			}},
+			wantStatus: "invalid",
+		},
+		{
 			name: "unknown tool",
 			calls: []ToolCall{{
 				ID:       "call_4",
