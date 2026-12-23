@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -62,7 +61,6 @@ type AgentSpec struct {
 	Config           AgentBasicConfig
 	Capabilities     AgentCapabilities
 	Prompt           string
-	MemesPath        string
 	ReviewPromptPath string
 	Preset           Preset
 }
@@ -281,22 +279,6 @@ func (c *Config) loadSingleAgent(name, dir string) (AgentSpec, error) {
 		return spec, fmt.Errorf("Agent %s prompt.md 超过 limits.input_bytes", name)
 	}
 	if spec.Capabilities.Memes {
-		memesPath := filepath.Join(dir, "memes.json")
-		if rawMemes, statErr := os.ReadFile(memesPath); statErr == nil {
-			if !utf8.Valid(rawMemes) {
-				return spec, fmt.Errorf("Agent %s memes.json 必须为 UTF-8", name)
-			}
-			trimmed := strings.TrimSpace(strings.TrimPrefix(string(rawMemes), "\ufeff"))
-			if trimmed != "" {
-				var entries []memeEntry
-				if err := json.Unmarshal([]byte(trimmed), &entries); err != nil {
-					return spec, fmt.Errorf("Agent %s memes.json 格式错误: %w", name, err)
-				}
-			}
-			spec.MemesPath = memesPath
-		} else if !os.IsNotExist(statErr) {
-			return spec, statErr
-		}
 		reviewPath := filepath.Join(dir, "02_nightly_review_prompt.md")
 		if rawRev, statErr := os.ReadFile(reviewPath); statErr == nil {
 			if !utf8.Valid(rawRev) {
@@ -381,7 +363,7 @@ func (c Config) MemeAgents() []AgentSpec {
 	var out []AgentSpec
 	for _, name := range c.AgentNames() {
 		spec := c.Agents[name]
-		if spec.Capabilities.Memes && spec.MemesPath != "" {
+		if spec.Capabilities.Memes {
 			out = append(out, spec)
 		}
 	}
@@ -390,18 +372,18 @@ func (c Config) MemeAgents() []AgentSpec {
 
 func (c Config) ResolveMemeAgent(kind, chatID string) (AgentSpec, bool) {
 	if kind == "group" {
-		if spec, ok := c.AmbientAgent(chatID); ok && spec.Capabilities.Memes && spec.MemesPath != "" {
+		if spec, ok := c.AmbientAgent(chatID); ok && spec.Capabilities.Memes {
 			return spec, true
 		}
-		if spec, ok := c.MentionAgent(chatID); ok && spec.Capabilities.Memes && spec.MemesPath != "" {
+		if spec, ok := c.MentionAgent(chatID); ok && spec.Capabilities.Memes {
 			return spec, true
 		}
 	} else if kind == "private" {
-		if spec, ok := c.PrivateAgent(); ok && spec.Capabilities.Memes && spec.MemesPath != "" {
+		if spec, ok := c.PrivateAgent(); ok && spec.Capabilities.Memes {
 			return spec, true
 		}
 	}
-	if spec, ok := c.AgentByName("social"); ok && spec.Capabilities.Memes && spec.MemesPath != "" {
+	if spec, ok := c.AgentByName("social"); ok && spec.Capabilities.Memes {
 		return spec, true
 	}
 	if list := c.MemeAgents(); len(list) > 0 {

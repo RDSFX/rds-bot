@@ -192,9 +192,11 @@ func BuildAgentRegistry(cfg Config, spec AgentSpec, skills map[string]skill, dep
 		}
 	}
 
-	if cap.Memes && spec.MemesPath != "" {
-		memesPath := spec.MemesPath
-		if err := addToolWithTimeout(r, socialSaveMemeToolName, "将查明的词条或新梗录入本地梗库 memes.json。只要触发了查询并查明含义，无论是否具备群聊复用价值，都默认调用此工具入库。", `{"type":"object","properties":{"keyword":{"type":"string","description":"触发词或梗的核心名称（2-12字）"},"meaning":{"type":"string","description":"一句话说清含义、出处或本群背景（群内部梗标注【群梗】）"},"reply_style":{"type":"string","description":"1到2个地道幽默的群聊接话示范，用 / 分隔"}},"required":["keyword","meaning","reply_style"],"additionalProperties":false}`, 5*time.Second, func(ctx context.Context, t *toolTask, b json.RawMessage) (ToolResult, error) {
+	if cap.Memes {
+		if err := addToolWithTimeout(r, socialSaveMemeToolName, "将查明的词条或新梗录入数据库梗库（memes 表）。只要触发了查询并查明含义，无论是否具备群聊复用价值，都默认调用此工具入库。", `{"type":"object","properties":{"keyword":{"type":"string","description":"触发词或梗的核心名称（2-12字）"},"meaning":{"type":"string","description":"一句话说清含义、出处或本群背景（群内部梗标注【群梗】）"},"reply_style":{"type":"string","description":"1到2个地道幽默的群聊接话示范，用 / 分隔"}},"required":["keyword","meaning","reply_style"],"additionalProperties":false}`, 5*time.Second, func(ctx context.Context, t *toolTask, b json.RawMessage) (ToolResult, error) {
+			if t.store == nil {
+				return ToolResult{}, fmt.Errorf("数据库未初始化，无法录入梗库")
+			}
 			var op struct {
 				Keyword    string `json:"keyword"`
 				Meaning    string `json:"meaning"`
@@ -203,7 +205,7 @@ func BuildAgentRegistry(cfg Config, spec AgentSpec, skills map[string]skill, dep
 			if json.Unmarshal(b, &op) != nil || strings.TrimSpace(op.Keyword) == "" || strings.TrimSpace(op.Meaning) == "" || strings.TrimSpace(op.ReplyStyle) == "" {
 				return ToolResult{}, fmt.Errorf("keyword、meaning、reply_style 均不能为空")
 			}
-			added, updated, _, err := mergeMemes(memesPath, []memeOp{{
+			added, updated, _, err := t.store.MergeMemes(spec.Name, []memeOp{{
 				Action:     "ADD",
 				Keyword:    op.Keyword,
 				Meaning:    op.Meaning,

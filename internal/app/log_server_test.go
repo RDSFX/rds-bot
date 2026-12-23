@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -72,20 +70,27 @@ func TestSocialDecideFenceAndReason(t *testing.T) {
 }
 
 func TestSocialKitMemesAndMerge(t *testing.T) {
-	dir := t.TempDir()
-	memesPath := filepath.Join(dir, "memes.json")
-	if err := os.WriteFile(memesPath, []byte(`[{"keyword":"old","meaning":"m0","reply_style":"r0"}]`), 0644); err != nil {
+	store, err := OpenStore(testDSN(t))
+	if err != nil {
 		t.Fatal(err)
 	}
-	spec := AgentSpec{Name: "social", Prompt: "静态人格", MemesPath: memesPath, Config: AgentBasicConfig{MaxReplyChars: 80}, Capabilities: AgentCapabilities{DecisionMode: true, Memes: true}}
+	defer store.Close()
+	if _, _, _, err := store.MergeMemes("social", []memeOp{{Action: "ADD", Keyword: "old", Meaning: "m0", ReplyStyle: "r0"}}, maxMemeEntries); err != nil {
+		t.Fatal(err)
+	}
+	spec := AgentSpec{Name: "social", Prompt: "静态人格", Config: AgentBasicConfig{MaxReplyChars: 80}, Capabilities: AgentCapabilities{DecisionMode: true, Memes: true}}
 	if sys := spec.DecisionSystemPrompt(nil); strings.Contains(sys, `"keyword":"old"`) {
 		t.Fatalf("system prompt should stay static without memes: %s", sys)
 	}
-	matched, hitNew := matchedMemesForBatch(memesPath, socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "old joke"}}})
+	entries, err := store.ListMemes("social")
+	if err != nil {
+		t.Fatal(err)
+	}
+	matched, hitNew := matchMemesInLines(entries, []socialLine{{Number: 1, New: true, Text: "old joke"}})
 	if !hitNew || len(matched) != 1 || matched[0].Keyword != "old" {
 		t.Fatalf("expected matched meme old, got matched=%+v hitNew=%v", matched, hitNew)
 	}
-	added, updated, _, err := mergeMemes(memesPath, []memeOp{
+	added, updated, _, err := store.MergeMemes("social", []memeOp{
 		{Action: "UPDATE", Keyword: "old", Meaning: "m1", ReplyStyle: "r1"},
 		{Action: "ADD", Keyword: "new1", Meaning: "m2", ReplyStyle: "r2"},
 		{Action: "ADD", Keyword: "new2", Meaning: "m3", ReplyStyle: "r3"},
@@ -93,7 +98,10 @@ func TestSocialKitMemesAndMerge(t *testing.T) {
 	if err != nil || added != 2 || updated != 1 {
 		t.Fatalf("unexpected merge result: added=%d updated=%d err=%v", added, updated, err)
 	}
-	text := loadMemesText(memesPath)
+	text, err := store.ListMemesJSON("social")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(text, `"old"`) || !strings.Contains(text, `"new1"`) || !strings.Contains(text, `"new2"`) {
 		t.Fatalf("expected cap=2 to keep newest 2 entries: %s", text)
 	}

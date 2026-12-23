@@ -44,7 +44,6 @@ func TestMultiAgentConfigRoutingAndOverrides(t *testing.T) {
 	writeJSON(filepath.Join(agentRoot, "social", "config.json"), map[string]any{"provider": "demo", "model": "flash", "max_reply_chars": 80, "max_replies_per_minute": 5})
 	writeJSON(filepath.Join(agentRoot, "social", "capabilities.json"), map[string]any{"decision_mode": true, "moegirl_search": true, "memes": true, "meme_lookup_gate": true})
 	_ = os.WriteFile(filepath.Join(agentRoot, "social", "prompt.md"), []byte("你是群友"), 0600)
-	_ = os.WriteFile(filepath.Join(agentRoot, "social", "memes.json"), []byte(`[{"keyword":"典","meaning":"经典","reply_style":"太典了"}]`), 0600)
 
 	writeJSON(filepath.Join(agentRoot, "coder", "config.json"), map[string]any{"provider": "demo", "model": "pro"})
 	writeJSON(filepath.Join(agentRoot, "coder", "capabilities.json"), map[string]any{"current_time": true, "short_url": true})
@@ -108,12 +107,6 @@ func TestMultiAgentConfigRoutingAndOverrides(t *testing.T) {
 }
 
 func TestMultiAgentRuntimeRoutingAndSharedCapabilities(t *testing.T) {
-	memesDir := t.TempDir()
-	memesPath := filepath.Join(memesDir, "memes.json")
-	if err := os.WriteFile(memesPath, []byte(`[{"keyword":"测试梗","meaning":"用于验证直答Agent复用梗库","reply_style":"复用了"}]`), 0600); err != nil {
-		t.Fatal(err)
-	}
-
 	c := testConfig()
 	c.Access.Groups = []string{"g-social", "g-direct-ambient"}
 	coderName := "coder"
@@ -129,8 +122,7 @@ func TestMultiAgentRuntimeRoutingAndSharedCapabilities(t *testing.T) {
 			CurrentTime: true,
 			Memes:       true,
 		},
-		MemesPath: memesPath,
-		Preset:    Preset{Provider: "test", Model: "coder-model"},
+		Preset: Preset{Provider: "test", Model: "coder-model"},
 	}
 	// 2. social: decision-mode Agent that also turns on current_time shared capability!
 	c.Agents["social"] = AgentSpec{
@@ -236,6 +228,9 @@ func TestMultiAgentRuntimeRoutingAndSharedCapabilities(t *testing.T) {
 	}}
 
 	b, s, tr := setupBot(t, c, model)
+	if _, _, _, err := s.MergeMemes("coder", []memeOp{{Action: "ADD", Keyword: "测试梗", Meaning: "用于验证直答Agent复用梗库", ReplyStyle: "复用了"}}, maxMemeEntries); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. @Bot in g-social routes to coder (direct mode + meme reuse!).
 	mCoder := Incoming{SelfID: "bot", ID: "m1", Kind: "group", ChatID: "g-social", UserID: "u1", Name: "张三", Text: "讲个测试梗", Mention: true}

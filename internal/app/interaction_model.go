@@ -162,11 +162,16 @@ func (s AgentSpec) Decide(ctx context.Context, client ModelClient, p Preset, bat
 	if reg == nil {
 		reg = NewRegistry()
 	}
+	if task == nil {
+		task = &toolTask{agentName: s.Name, logSource: "social"}
+	}
 	var memeEntries []memeEntry
 	var hitNew bool
-	if s.Capabilities.Memes && s.MemesPath != "" {
-		memeEntries = loadMemeEntries(s.MemesPath)
-		_, hitNew = matchMemesInLines(memeEntries, batch.Lines)
+	if s.Capabilities.Memes && task.store != nil {
+		if entries, listErr := task.store.ListMemes(s.Name); listErr == nil {
+			memeEntries = entries
+			_, hitNew = matchMemesInLines(memeEntries, batch.Lines)
+		}
 	}
 
 	sys := Message{Role: "system", Content: s.DecisionSystemPrompt(reg)}
@@ -229,18 +234,14 @@ func (s AgentSpec) Decide(ctx context.Context, client ModelClient, p Preset, bat
 	}
 
 	hasLookupTool := reg.hasTool(socialMoegirlToolName) || reg.hasTool(socialWebSearchToolName)
-	mustLookup := s.Capabilities.MemeLookupGate && s.Capabilities.Memes && s.MemesPath != "" && hasLookupTool && batchHasSearchableText(batch) && !hitNew
+	mustLookup := s.Capabilities.MemeLookupGate && s.Capabilities.Memes && hasLookupTool && batchHasSearchableText(batch) && !hitNew
 	lookedUp := !mustLookup
 
 	maxSteps := s.EffectiveMaxSteps(defaultMaxSocialToolSteps)
 	reqTimeout := s.EffectiveRequestSeconds(cfg.Limits.RequestSeconds)
 	maxChars := s.EffectiveMaxReplyChars()
 
-	toolCtx := ctx
-	if task == nil {
-		task = &toolTask{agentName: s.Name, logSource: "social"}
-	}
-	toolCtx = context.WithValue(toolCtx, taskKey{}, task)
+	toolCtx := context.WithValue(ctx, taskKey{}, task)
 
 	messages := []Message{sys, user}
 	var m Message

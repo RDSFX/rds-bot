@@ -295,10 +295,12 @@ func (a *Agent) RunWithSpec(ctx context.Context, id int64, m Incoming, generatio
 	if rawContent == "" {
 		rawContent = initialSocialContent(m)
 	}
-	if spec.Capabilities.Memes && spec.MemesPath != "" {
-		if matched := matchMemesInText(loadMemeEntries(spec.MemesPath), m.Text); len(matched) > 0 {
-			if raw, marshalErr := json.Marshal(matched); marshalErr == nil {
-				m.Text = appendSocialBlock(m.Text, "[命中梗库参考]\n"+string(raw))
+	if spec.Capabilities.Memes && a.Store != nil {
+		if entries, listErr := a.Store.ListMemes(spec.Name); listErr == nil {
+			if matched := matchMemesInText(entries, m.Text); len(matched) > 0 {
+				if raw, marshalErr := json.Marshal(matched); marshalErr == nil {
+					m.Text = appendSocialBlock(m.Text, "[命中梗库参考]\n"+string(raw))
+				}
 			}
 		}
 	}

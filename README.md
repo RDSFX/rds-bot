@@ -13,7 +13,7 @@
 | [docs/使用说明.md](docs/使用说明.md) | Windows 部署、PostgreSQL 初始化、Bot 启停、备份与常用只读查询 |
 | [docs/配置说明.md](docs/配置说明.md) | `.config/` 与 `.config/.agent/` 下所有配置文件的逐字段说明与当前默认值 |
 | [docs/事件树.md](docs/事件树.md) | 消息入站、多 Agent 路由、会话调度、共享能力执行与发送回执全链路 |
-| [docs/数据库结构.md](docs/数据库结构.md) | PostgreSQL 八张统一业务表与字段含义 |
+| [docs/数据库结构.md](docs/数据库结构.md) | PostgreSQL 九张统一业务表与字段含义（含梗库 `memes` 表） |
 
 ---
 
@@ -32,7 +32,7 @@
     - `config.json`：基本参数配置（专属模型或留空跟随 `/provider`、超时、步数、上下文预算、字数上限、限流与影子模式等）。
     - `capabilities.json`：公共能力开关配置（执行模式、引用/语音/识图、联网/萌娘/短码/时间/回溯、技能/文件/附件/Shell、梗库等）。
     - `prompt.md`：该 Agent 的专属系统提示词（决定人格与回复风格）。
-    - 可选本地资源（如 `memes.json`、`02_nightly_review_prompt.md`）。
+    - 可选模板文件（如 `02_nightly_review_prompt.md`，用于每日 03:00 夜间复盘更新数据库 `memes` 梗库表）。
 - [.provider/](.config/.provider/)：`default.json`、`no_vision_models.json`、`.chat/`（聊天渠道）、`.image/`（生图渠道配置存储区域）与 `.cache/`（模型缓存）。
 - [.skills/](.config/.skills/)：skill 依赖配置文件的存储区域；标准流程 skill 存放在 [skills/](skills/) 下。
 - [vision_prompt.md](.config/vision_prompt.md)：公共独立识图系统提示词。
@@ -65,7 +65,7 @@ go run ./cmd/bot -config .config
   - `false`（直接回复模式，如预置 `task`）：每次触发直接执行多步工具循环并分块发送（清理 Markdown），持久化至 `tasks` / `messages` / `deliveries`。
   - `true`（决策模式，如预置 `social`）：从统一 `messages` 表加载同会话同代历史时间线，通过 `submit_decision` 提交 `silent` / `wait` / `say`，支持单行字数限制、重复过滤、60 秒持久化限流与 `shadow_mode` 影子试运行，统一记录至 `decisions`（附 `agent` 与 `route` 字段）。
 - **公共预处理能力**：引用消息还原（`quote`、`get_msg` 含卡片解析）、语音自动转写（`audio`、`get_record` + `/tools/asr`）、图片统一处理（`vision`、最多 4 张、常规 5 MiB / GIF 原样直传 20 MiB、复用 `vision_prompt.md` + `vision_cache` + `vision_seconds`）在所有 Agent 间统一复用。
-- **公共工具能力**：`web_search`、`web_fetch`、`moegirl_search`、`current_time`、`short_url`、`recall_tool_result`、`transcribe_audio`、`understand_image`、`read_skill`、`list_dir`/`read_file`/`write_file`（`file_tools`）、`attach_file`、`run_command`（`run_skill` 与 `shell` 独立授权）、以及 `memes`（按需命中注入 `memes.json`、`save_meme` 工具与可选每日 03:00 离线复盘）均可按需为任意 Agent 单独开启或关闭。
+- **公共工具能力**：`web_search`、`web_fetch`、`moegirl_search`、`current_time`、`short_url`、`recall_tool_result`、`transcribe_audio`、`understand_image`、`read_skill`、`list_dir`/`read_file`/`write_file`（`file_tools`）、`attach_file`、`run_command`（`run_skill` 与 `shell` 独立授权）、以及 `memes`（从 PostgreSQL `memes` 表按需命中注入、`save_meme` 工具与可选每日 03:00 离线复盘）均可按需为任意 Agent 单独开启或关闭。
 - **灵活路由（`.config/.agent/routing.json`）**：
   - `private`：私聊走的 Agent（默认 `"task"`）。
   - `mention`：群聊 `@Bot` 或引用 Bot 消息走的 Agent（默认 `"task"`）。
@@ -85,7 +85,7 @@ go run ./cmd/bot -config .config
 | `/provider <ID>` | 管理员切换当前会话模型（支持列表编号或稳定哈希 ID；对未固定 `provider`/`model` 的 Agent 生效） |
 | `/stop` | 管理员停止当前会话执行并清空等待队列 |
 | `/new` | 管理员开始新会话（保留当前模型，同步重置本群社交上下文代数） |
-| `/meme list` / `/meme del <关键词>` | 管理员查看或删除当前聊天对应 Agent 的 `memes.json` 梗库条目 |
+| `/meme list` / `/meme del <关键词>` | 管理员查看或删除当前聊天对应 Agent 在数据库 `memes` 表中的梗库条目 |
 
 > 群聊中使用上述指令无需 `@Bot` 或引用 Bot；私聊用户可执行所有指令。
 
@@ -103,7 +103,7 @@ go run ./cmd/bot -config .config
 | `web_search` | `web_search` | 传入 `query` 调用 `POST /tools/search`（同时开启 `short_url` 时自动附带 `[可用短码]`） |
 | `web_fetch` | `web_fetch` | 传入 `url` 调用 `POST /tools/fetch` 读取网页正文 |
 | `moegirl_search` | `moegirl_search` | 查询萌娘百科 ACGN/词条/热梗摘要（只读） |
-| `save_meme` | `memes` | 将词条或新梗录入当前 Agent 目录下的 `memes.json` |
+| `save_meme` | `memes` | 将词条或新梗录入 PostgreSQL `memes` 表（按当前 Agent 隔离） |
 | `transcribe_audio` | `audio` | 转写任务目录内音频，或省略参数读取本轮已转写的 QQ 语音 |
 | `understand_image` | `vision` | 传入 `question`，调用 `default.json` 的 `vision` 渠道与 `vision_prompt.md` 解读本轮图片（直接回复模式生效） |
 | `read_skill` | `read_skill` | 按 `name` 读取 `skills/` 下对应技能的 `SKILL.md` 说明，附带脚本入口提示并在启用工作区能力时自动将 `assets/` 资源复制到当前任务目录 |
@@ -122,7 +122,7 @@ go run ./cmd/bot -config .config
 
 - **会话与上下文**：同群共享会话并保留发言者身份，私聊独立；所有入站消息、模型回复与历史记录统一收纳于 `messages` 表（以 `route` 标识 `private` / `mention` / `ambient` 并记录目标 `agent`），直接回复模式按 `context_bytes` 从最近完整轮次向前裁剪，决策模式按同会话同代读取时间线，历史图片均替换为 `[历史图片]`。
 - **卡片与小程序解析**：入站消息与 `get_msg` 引用消息均支持解析 QQ 小程序 / Ark JSON 卡片（`json`）、链接分享（`share`）、音乐分享（`music`）、XML 卡片（`xml`）及商城表情（`mface`），提取来源、标题、简介、作者与跳转链接供所有 Agent 读取。
-- **数据库**：PostgreSQL 精简重整为 **8 张统一业务表**（统一 `messages`、`decisions` 与 `tool_calls`，均记录 `agent` 与 `route` 归属），表结构见[数据库结构](docs/数据库结构.md)，旧库无损升级脚本见 [deploy/migrate_v2_multi_agent.sql](deploy/migrate_v2_multi_agent.sql)，常用查询见[使用说明](docs/使用说明.md#4-常用只读查询)。
+- **数据库**：PostgreSQL 统一采用 **9 张业务表**（统一 `messages`、`decisions`、`tool_calls` 与 `memes` 梗库表，均记录 `agent` 归属），表结构见[数据库结构](docs/数据库结构.md)，旧库无损升级脚本见 [deploy/migrate_v2_multi_agent.sql](deploy/migrate_v2_multi_agent.sql)（迁移后自动清理不再使用的旧表；预置梗库导入见 [deploy/seed_memes.sql](deploy/seed_memes.sql)），常用查询见[使用说明](docs/使用说明.md#4-常用只读查询)。
 
 ---
 

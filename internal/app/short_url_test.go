@@ -2,8 +2,6 @@ package app
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -54,14 +52,23 @@ func TestVisionCacheHit(t *testing.T) {
 }
 
 func TestMemeDeleteAndCommand(t *testing.T) {
-	dir := t.TempDir()
-	memesPath := filepath.Join(dir, "memes.json")
-	if err := os.WriteFile(memesPath, []byte(`[{"keyword":"老梗","meaning":"测试含义","reply_style":"测试接话"},{"keyword":"新梗","meaning":"新含义","reply_style":"新接话"}]`), 0644); err != nil {
+	store, err := OpenStore(testDSN(t))
+	if err != nil {
 		t.Fatal(err)
 	}
-	b := &Bot{cfg: Config{Agents: map[string]AgentSpec{
-		"social": {Name: "social", Capabilities: AgentCapabilities{Memes: true}, MemesPath: memesPath},
-	}}}
+	defer store.Close()
+	if _, _, _, err := store.MergeMemes("social", []memeOp{
+		{Action: "ADD", Keyword: "老梗", Meaning: "测试含义", ReplyStyle: "测试接话"},
+		{Action: "ADD", Keyword: "新梗", Meaning: "新含义", ReplyStyle: "新接话"},
+	}, maxMemeEntries); err != nil {
+		t.Fatal(err)
+	}
+	b := &Bot{
+		store: store,
+		cfg: Config{Agents: map[string]AgentSpec{
+			"social": {Name: "social", Capabilities: AgentCapabilities{Memes: true}},
+		}},
+	}
 	out, err := b.memeCommand("group", "g1", "list")
 	if err != nil || !strings.Contains(out, "老梗") || !strings.Contains(out, "新梗") {
 		t.Fatalf("unexpected list output: %q err=%v", out, err)
@@ -70,8 +77,9 @@ func TestMemeDeleteAndCommand(t *testing.T) {
 	if err != nil || !strings.Contains(out, "已删除梗: 老梗") {
 		t.Fatalf("unexpected del output: %q err=%v", out, err)
 	}
-	if text := loadMemesText(memesPath); strings.Contains(text, "老梗") || !strings.Contains(text, "新梗") {
-		t.Fatalf("unexpected memes.json after delete: %s", text)
+	text, err := store.ListMemesJSON("social")
+	if err != nil || strings.Contains(text, "老梗") || !strings.Contains(text, "新梗") {
+		t.Fatalf("unexpected memes table after delete: %s (err=%v)", text, err)
 	}
 }
 

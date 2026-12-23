@@ -6,9 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -97,8 +95,6 @@ func parseNightlyReviewOps(resp Message) ([]memeOp, string, error) {
 	return ops, raw, nil
 }
 
-var memesMu sync.Mutex
-
 type memeEntry struct {
 	Keyword    string `json:"keyword"`
 	Meaning    string `json:"meaning"`
@@ -110,35 +106,6 @@ type memeOp struct {
 	Keyword    string `json:"keyword"`
 	Meaning    string `json:"meaning"`
 	ReplyStyle string `json:"reply_style"`
-}
-
-func loadMemesText(path string) string {
-	if path == "" {
-		return "[]"
-	}
-	memesMu.Lock()
-	defer memesMu.Unlock()
-	raw, err := os.ReadFile(path)
-	if err != nil || !utf8.Valid(raw) {
-		return "[]"
-	}
-	trimmed := strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff"))
-	if trimmed == "" {
-		return "[]"
-	}
-	return trimmed
-}
-
-func loadMemeEntries(path string) []memeEntry {
-	if path == "" {
-		return nil
-	}
-	raw := loadMemesText(path)
-	var entries []memeEntry
-	if json.Unmarshal([]byte(raw), &entries) != nil || len(entries) == 0 {
-		return nil
-	}
-	return entries
 }
 
 func matchMemesInText(entries []memeEntry, text string) []memeEntry {
@@ -181,15 +148,6 @@ func matchMemesInLines(entries []memeEntry, lines []socialLine) ([]memeEntry, bo
 	return matched, hitNew
 }
 
-func matchedMemesForBatch(path string, batch socialBatch) ([]memeEntry, bool) {
-	return matchMemesInLines(loadMemeEntries(path), batch.Lines)
-}
-
-func batchMatchesMemes(path string, batch socialBatch) bool {
-	_, hitNew := matchedMemesForBatch(path, batch)
-	return hitNew
-}
-
 func batchHasSearchableText(batch socialBatch) bool {
 	for _, l := range batch.Lines {
 		if !l.New || l.Self {
@@ -206,114 +164,15 @@ func batchHasSearchableText(batch socialBatch) bool {
 	return false
 }
 
-func mergeMemes(path string, ops []memeOp, maxCount int) (added, updated, deleted int, err error) {
-	if len(ops) == 0 {
-		return 0, 0, 0, nil
-	}
-	if maxCount <= 0 {
-		maxCount = maxMemeEntries
-	}
-	memesMu.Lock()
-	defer memesMu.Unlock()
-
-	var entries []memeEntry
-	if raw, readErr := os.ReadFile(path); readErr == nil {
-		trimmed := strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff"))
-		if trimmed != "" {
-			if err := json.Unmarshal([]byte(trimmed), &entries); err != nil {
-				return 0, 0, 0, fmt.Errorf("解析梗库失败: %w", err)
-			}
-		}
-	} else if !os.IsNotExist(readErr) {
-		return 0, 0, 0, readErr
-	}
-
-	rebuildIndex := func() map[string]int {
-		m := make(map[string]int, len(entries))
-		for i, e := range entries {
-			m[strings.ToLower(strings.TrimSpace(e.Keyword))] = i
-		}
-		return m
-	}
-	indexByKeyword := rebuildIndex()
-
-	for _, op := range ops {
-		action := strings.ToUpper(strings.TrimSpace(op.Action))
-		kw := strings.TrimSpace(op.Keyword)
-		if kw == "" {
-			continue
-		}
-		key := strings.ToLower(kw)
-		idx, exists := indexByKeyword[key]
-		if action == "DELETE" {
-			if exists {
-				entries = append(entries[:idx], entries[idx+1:]...)
-				indexByKeyword = rebuildIndex()
-				deleted++
-			}
-			continue
-		}
-		meaning := strings.TrimSpace(op.Meaning)
-		reply := strings.TrimSpace(op.ReplyStyle)
-		if meaning == "" || reply == "" {
-			continue
-		}
-		switch action {
-		case "ADD", "UPDATE":
-			if exists {
-				entries[idx] = memeEntry{Keyword: kw, Meaning: meaning, ReplyStyle: reply}
-				updated++
-			} else {
-				indexByKeyword[key] = len(entries)
-				entries = append(entries, memeEntry{Keyword: kw, Meaning: meaning, ReplyStyle: reply})
-				added++
-			}
-		}
-	}
-
-	if added == 0 && updated == 0 && deleted == 0 {
-		return 0, 0, 0, nil
-	}
-	if len(entries) > maxCount {
-		entries = entries[len(entries)-maxCount:]
-	}
-	out, err := json.MarshalIndent(entries, "", "  ")
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return 0, 0, 0, err
-	}
-	temp, err := os.CreateTemp(filepath.Dir(path), "memes-*.tmp")
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	tempName := temp.Name()
-	defer os.Remove(tempName)
-	if _, err := temp.Write(append(out, '\n')); err != nil {
-		temp.Close()
-		return 0, 0, 0, err
-	}
-	if err := temp.Sync(); err != nil {
-		temp.Close()
-		return 0, 0, 0, err
-	}
-	if err := temp.Close(); err != nil {
-		return 0, 0, 0, err
-	}
-	if err := replaceCacheFile(tempName, path); err != nil {
-		return 0, 0, 0, err
-	}
-	return added, updated, deleted, nil
-}
-
 func (b *Bot) memeCommand(chatKind, chatID, arg string) (string, error) {
 	cfg := b.configSnapshot()
 	spec, ok := cfg.ResolveMemeAgent(chatKind, chatID)
-	if !ok || spec.MemesPath == "" {
-		return "当前未配置社交梗库文件（memes.json）", nil
+	if !ok {
+		return "当前未启用任何带梗库能力的 Agent", nil
 	}
-	path := spec.MemesPath
+	if b.store == nil {
+		return "", fmt.Errorf("数据库未初始化")
+	}
 	fields := strings.Fields(strings.TrimSpace(arg))
 	sub := "list"
 	if len(fields) > 0 {
@@ -321,9 +180,8 @@ func (b *Bot) memeCommand(chatKind, chatID, arg string) (string, error) {
 	}
 	switch sub {
 	case "list":
-		raw := loadMemesText(path)
-		var entries []memeEntry
-		if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		entries, err := b.store.ListMemes(spec.Name)
+		if err != nil {
 			return "", err
 		}
 		if len(entries) == 0 {
@@ -341,7 +199,7 @@ func (b *Bot) memeCommand(chatKind, chatID, arg string) (string, error) {
 		if kw == "" {
 			return "用法：/meme del <关键词>", nil
 		}
-		_, _, deleted, err := mergeMemes(path, []memeOp{{Action: "DELETE", Keyword: kw}}, maxMemeEntries)
+		_, _, deleted, err := b.store.MergeMemes(spec.Name, []memeOp{{Action: "DELETE", Keyword: kw}}, maxMemeEntries)
 		if err != nil {
 			return "", err
 		}
@@ -356,7 +214,7 @@ func (b *Bot) memeCommand(chatKind, chatID, arg string) (string, error) {
 
 func (b *Bot) hasNightlyReviewAgent() bool {
 	for _, spec := range b.cfg.Agents {
-		if spec.Capabilities.Memes && spec.MemesPath != "" && spec.ReviewPromptPath != "" {
+		if spec.Capabilities.Memes && spec.ReviewPromptPath != "" {
 			return true
 		}
 	}
@@ -364,7 +222,7 @@ func (b *Bot) hasNightlyReviewAgent() bool {
 }
 
 func (b *Bot) recordDailySocialLocked(spec AgentSpec, m Incoming) {
-	if !spec.Capabilities.Memes || spec.ReviewPromptPath == "" || spec.MemesPath == "" {
+	if !spec.Capabilities.Memes || spec.ReviewPromptPath == "" {
 		return
 	}
 	text := strings.TrimSpace(m.Text)
@@ -407,7 +265,7 @@ func (b *Bot) runNightlyReviewLoop() {
 }
 
 func (b *Bot) runNightlyReviewOnce(ctx context.Context) {
-	if b.agent == nil || b.agent.Model == nil {
+	if b.agent == nil || b.agent.Model == nil || b.store == nil {
 		return
 	}
 	b.mu.Lock()
@@ -444,7 +302,7 @@ func (b *Bot) runNightlyReviewOnce(ctx context.Context) {
 
 	for key, lines := range snapshot {
 		spec, ok := cfg.AgentByName(key.agent)
-		if !ok || !spec.Capabilities.Memes || spec.ReviewPromptPath == "" || spec.MemesPath == "" {
+		if !ok || !spec.Capabilities.Memes || spec.ReviewPromptPath == "" {
 			continue
 		}
 		rawPrompt, err := os.ReadFile(spec.ReviewPromptPath)
@@ -463,7 +321,12 @@ func (b *Bot) runNightlyReviewOnce(ctx context.Context) {
 			restoreLogs(key, lines)
 			continue
 		}
-		memesJSON := loadMemesText(spec.MemesPath)
+		memesJSON, err := b.store.ListMemesJSON(spec.Name)
+		if err != nil {
+			restoreLogs(key, lines)
+			b.logger.Warn("读取梗库失败", "agent", spec.Name, "error", err)
+			continue
+		}
 		content := strings.ReplaceAll(promptTpl, "{{EXISTING_MEMES_JSON}}", memesJSON)
 		content = strings.ReplaceAll(content, "{{TODAY_CHAT_LOGS}}", strings.Join(lines, "\n"))
 
@@ -483,7 +346,7 @@ func (b *Bot) runNightlyReviewOnce(ctx context.Context) {
 			b.emitLog(LogEvent{Source: "social", Level: "error", Session: key.session, Title: "夜间梗库复盘解析失败", Detail: raw, Meta: map[string]any{"agent": spec.Name, "model": p.Provider + "/" + p.Model}})
 			continue
 		}
-		added, updated, deleted, err := mergeMemes(spec.MemesPath, ops, maxMemeEntries)
+		added, updated, deleted, err := b.store.MergeMemes(spec.Name, ops, maxMemeEntries)
 		if err != nil {
 			restoreLogs(key, lines)
 			b.logger.Warn("夜间梗库写入失败", "agent", spec.Name, "session", key.session, "error", err)

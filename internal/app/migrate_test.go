@@ -129,9 +129,28 @@ SELECT setval(pg_get_serial_sequence('interaction_decisions','id'), 10, true);
 	}
 	defer store.Close()
 
+	// Verify obsolete old tables are completely removed and ONLY the 9 active tables remain!
+	rows, err := store.db.Query("SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		tables = append(tables, name)
+	}
+	rows.Close()
+	wantTables := []string{"decisions", "deliveries", "memes", "messages", "sessions", "short_urls", "tasks", "tool_calls", "vision_cache"}
+	if strings.Join(tables, ",") != strings.Join(wantTables, ",") {
+		t.Fatalf("remaining tables = %v, want %v", tables, wantTables)
+	}
+
 	// Verify exact row counts:
 	// - messages: 6 direct rows + 2 social-only rows (2 overlapping rows merged!) = 8
-	var msgCount, decCount, tcCount int
+	var msgCount, decCount, tcCount, memeCount int
 	if err := store.db.QueryRow("SELECT count(*) FROM messages").Scan(&msgCount); err != nil || msgCount != 8 {
 		t.Fatalf("messages count = %d (err=%v), want 8", msgCount, err)
 	}
@@ -140,6 +159,9 @@ SELECT setval(pg_get_serial_sequence('interaction_decisions','id'), 10, true);
 	}
 	if err := store.db.QueryRow("SELECT count(*) FROM tool_calls").Scan(&tcCount); err != nil || tcCount != 1 {
 		t.Fatalf("tool_calls count = %d (err=%v), want 1", tcCount, err)
+	}
+	if err := store.db.QueryRow("SELECT count(*) FROM memes WHERE agent='social'").Scan(&memeCount); err != nil || memeCount != 13 {
+		t.Fatalf("memes count = %d (err=%v), want 13", memeCount, err)
 	}
 
 	// Verify decisions provenance (id preserved, agent='social', route='ambient', generation=8)
@@ -209,5 +231,24 @@ SELECT setval(pg_get_serial_sequence('interaction_decisions','id'), 10, true);
 	recRes, err := recallResult(recallCtx, []byte(`{"task_id":1,"call_id":"c1","offset":0}`))
 	if err != nil || !strings.Contains(recRes.Content, "晴天 25度") {
 		t.Fatalf("recall on migrated tool_call failed: res=%+v err=%v", recRes, err)
+	}
+
+	// Verify deploy/seed_memes.sql is idempotent on top of migrated DB (still 13 rows).
+	rawSeed, err := os.ReadFile(filepath.Join("..", "..", "deploy", "seed_memes.sql"))
+	if err != nil {
+		t.Fatalf("read seed_memes.sql: %v", err)
+	}
+	var seedLines []string
+	for _, line := range strings.Split(string(rawSeed), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), `\`) {
+			continue
+		}
+		seedLines = append(seedLines, line)
+	}
+	if _, err := store.db.Exec(strings.Join(seedLines, "\n")); err != nil {
+		t.Fatalf("execute seed_memes.sql failed: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT count(*) FROM memes WHERE agent='social'").Scan(&memeCount); err != nil || memeCount != 13 {
+		t.Fatalf("memes count after idempotent seed = %d (err=%v), want 13", memeCount, err)
 	}
 }

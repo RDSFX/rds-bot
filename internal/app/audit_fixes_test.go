@@ -41,10 +41,11 @@ func TestParseOneBotNumericIDs(t *testing.T) {
 }
 
 func TestSocialUnmatchedMemeNoContradictorySubmitNudge(t *testing.T) {
-	memesPath := filepath.Join(t.TempDir(), "memes.json")
-	if err := os.WriteFile(memesPath, []byte(`[]`), 0644); err != nil {
+	store, err := OpenStore(testDSN(t))
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer store.Close()
 	spec := AgentSpec{
 		Name:   "social",
 		Prompt: "测试人格",
@@ -55,7 +56,6 @@ func TestSocialUnmatchedMemeNoContradictorySubmitNudge(t *testing.T) {
 			Memes:          true,
 			MemeLookupGate: true,
 		},
-		MemesPath: memesPath,
 	}
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "陌生新梗"}}}
 
@@ -70,7 +70,7 @@ func TestSocialUnmatchedMemeNoContradictorySubmitNudge(t *testing.T) {
 	_ = addTool(reg, socialMoegirlToolName, "moegirl", `{"type":"object","properties":{"query":{"type":"string"}}}`, func(context.Context, *toolTask, json.RawMessage) (ToolResult, error) {
 		return ToolResult{Content: "未收录"}, nil
 	})
-	_, status := spec.Decide(t.Context(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
+	_, status := spec.Decide(t.Context(), model, Preset{Model: "social"}, batch, reg, Config{}, &toolTask{store: store, agentName: "social"}, nil)
 	if status != "invalid" || calls != 2 {
 		t.Fatalf("expected single lookup nudge then invalid (2 calls), got status=%s calls=%d prompts=%q", status, calls, prompts)
 	}
@@ -186,13 +186,14 @@ func TestClipBounds(t *testing.T) {
 }
 
 func TestNightlyReviewRetainsLogsOnFailure(t *testing.T) {
-	dir := t.TempDir()
-	reviewPath := filepath.Join(dir, "02_nightly_review_prompt.md")
-	memesPath := filepath.Join(dir, "memes.json")
-	if err := os.WriteFile(reviewPath, []byte("review {{EXISTING_MEMES_JSON}} {{TODAY_CHAT_LOGS}}"), 0644); err != nil {
+	store, err := OpenStore(testDSN(t))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(memesPath, []byte("[]"), 0644); err != nil {
+	defer store.Close()
+	dir := t.TempDir()
+	reviewPath := filepath.Join(dir, "02_nightly_review_prompt.md")
+	if err := os.WriteFile(reviewPath, []byte("review {{EXISTING_MEMES_JSON}} {{TODAY_CHAT_LOGS}}"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	cfg := Config{
@@ -201,14 +202,13 @@ func TestNightlyReviewRetainsLogsOnFailure(t *testing.T) {
 				Name:             "social",
 				Capabilities:     AgentCapabilities{DecisionMode: true, Memes: true},
 				ReviewPromptPath: reviewPath,
-				MemesPath:        memesPath,
 				Preset:           Preset{Provider: "p", Model: "m"},
 			},
 		},
 	}
 	key := dailyLogKey{agent: "social", session: "s1"}
 	// Nil agent must not panic.
-	nilBot := &Bot{cfg: cfg, logger: slog.Default(), dailySocialLogs: map[dailyLogKey][]string{key: {"line1"}}}
+	nilBot := &Bot{cfg: cfg, store: store, logger: slog.Default(), dailySocialLogs: map[dailyLogKey][]string{key: {"line1"}}}
 	nilBot.runNightlyReviewOnce(t.Context())
 	if len(nilBot.dailySocialLogs[key]) != 1 {
 		t.Fatalf("expected logs retained when agent is nil")
@@ -217,6 +217,7 @@ func TestNightlyReviewRetainsLogsOnFailure(t *testing.T) {
 	// Model error must restore logs.
 	b := &Bot{
 		cfg:             cfg,
+		store:           store,
 		logger:          slog.Default(),
 		agent:           &Agent{Model: fakeModel{fn: func(context.Context, Preset, []Message) (Message, error) { return Message{}, errors.New("boom") }}},
 		dailySocialLogs: map[dailyLogKey][]string{key: {"line1", "line2"}},

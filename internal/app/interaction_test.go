@@ -46,7 +46,7 @@ func setSocialShadow(c *Config, shadow bool) {
 	s.Config.ShadowMode = shadow
 	c.Agents["social"] = s
 }
-func testDecisionSpec(prompt, memesPath string, maxChars, budget, maxSteps int) AgentSpec {
+func testDecisionSpec(prompt string, withMemes bool, maxChars, budget, maxSteps int) AgentSpec {
 	return AgentSpec{
 		Name:   "social",
 		Prompt: prompt,
@@ -58,10 +58,9 @@ func testDecisionSpec(prompt, memesPath string, maxChars, budget, maxSteps int) 
 		},
 		Capabilities: AgentCapabilities{
 			DecisionMode:   true,
-			Memes:          memesPath != "",
-			MemeLookupGate: memesPath != "",
+			Memes:          withMemes,
+			MemeLookupGate: withMemes,
 		},
-		MemesPath: memesPath,
 	}
 }
 func registerTestTool(t *testing.T, r *Registry, name string, fn func(context.Context, json.RawMessage) (ToolResult, error)) {
@@ -306,7 +305,7 @@ func (m toolCaptureModel) Complete(ctx context.Context, p Preset, msgs []Message
 }
 
 func TestInteractionDecisionTool(t *testing.T) {
-	spec := testDecisionSpec("测试人格", "", 20, 4096, 4)
+	spec := testDecisionSpec("测试人格", false, 20, 4096, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "兄弟们"}}}
 
 	cases := []struct {
@@ -488,7 +487,7 @@ func TestNightlyReviewTool(t *testing.T) {
 }
 
 func TestSocialWebSearchLoop(t *testing.T) {
-	spec := testDecisionSpec("测试人格", "", 40, 8192, 4)
+	spec := testDecisionSpec("测试人格", false, 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "kskbl 啥意思"}}}
 	var step int
 	var searchedQuery string
@@ -533,9 +532,12 @@ func TestSocialWebSearchLoop(t *testing.T) {
 }
 
 func TestSocialSearchAndSaveMeme(t *testing.T) {
-	dir := t.TempDir()
-	memesPath := filepath.Join(dir, "memes.json")
-	spec := testDecisionSpec("测试人格", memesPath, 40, 8192, 4)
+	store, err := OpenStore(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	spec := testDecisionSpec("测试人格", true, 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "曼波啥意思"}}}
 	var step int
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, _ []Message, tools []ToolDefinition) (Message, error) {
@@ -585,18 +587,18 @@ func TestSocialSearchAndSaveMeme(t *testing.T) {
 		var op memeOp
 		_ = json.Unmarshal(args, &op)
 		op.Action = "ADD"
-		added, updated, _, err := mergeMemes(memesPath, []memeOp{op}, maxMemeEntries)
+		added, updated, _, err := store.MergeMemes("social", []memeOp{op}, maxMemeEntries)
 		if err != nil {
 			return ToolResult{}, err
 		}
 		return ToolResult{Content: fmt.Sprintf("saved %d/%d", added, updated)}, nil
 	})
-	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, &toolTask{store: store, agentName: "social"}, nil)
 	if status != "ok" || d.Action != "say" || d.Text != "曼波~" {
 		t.Fatalf("unexpected result: status=%s d=%+v", status, d)
 	}
-	if got := loadMemesText(memesPath); !strings.Contains(got, "曼波") || !strings.Contains(got, "诗歌剧") {
-		t.Fatalf("expected meme saved to %s, got: %s", memesPath, got)
+	if got, err := store.ListMemesJSON("social"); err != nil || !strings.Contains(got, "曼波") || !strings.Contains(got, "诗歌剧") {
+		t.Fatalf("expected meme saved to memes table, got: %s (err=%v)", got, err)
 	}
 }
 
@@ -643,9 +645,12 @@ func TestSearchMoegirl(t *testing.T) {
 }
 
 func TestSocialMoegirlAndSaveMeme(t *testing.T) {
-	dir := t.TempDir()
-	memesPath := filepath.Join(dir, "memes.json")
-	spec := testDecisionSpec("测试人格", memesPath, 40, 8192, 4)
+	store, err := OpenStore(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	spec := testDecisionSpec("测试人格", true, 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "MJ宇宙是什么"}}}
 	var step int
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, _ []Message, tools []ToolDefinition) (Message, error) {
@@ -697,28 +702,31 @@ func TestSocialMoegirlAndSaveMeme(t *testing.T) {
 		var op memeOp
 		_ = json.Unmarshal(args, &op)
 		op.Action = "ADD"
-		added, updated, _, err := mergeMemes(memesPath, []memeOp{op}, maxMemeEntries)
+		added, updated, _, err := store.MergeMemes("social", []memeOp{op}, maxMemeEntries)
 		if err != nil {
 			return ToolResult{}, err
 		}
 		return ToolResult{Content: fmt.Sprintf("saved %d/%d", added, updated)}, nil
 	})
-	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, &toolTask{store: store, agentName: "social"}, nil)
 	if status != "ok" || d.Action != "say" || d.Text != "78元不烧心盒饭警告" {
 		t.Fatalf("unexpected result: status=%s d=%+v", status, d)
 	}
-	if got := loadMemesText(memesPath); !strings.Contains(got, "MJ宇宙") || !strings.Contains(got, "MJ蜘蛛侠") {
-		t.Fatalf("expected meme saved to %s, got: %s", memesPath, got)
+	if got, err := store.ListMemesJSON("social"); err != nil || !strings.Contains(got, "MJ宇宙") || !strings.Contains(got, "MJ蜘蛛侠") {
+		t.Fatalf("expected meme saved to memes table, got: %s (err=%v)", got, err)
 	}
 }
 
 func TestSocialMemeHitSkipsMandatoryLookup(t *testing.T) {
-	dir := t.TempDir()
-	memesPath := filepath.Join(dir, "memes.json")
-	if _, _, _, err := mergeMemes(memesPath, []memeOp{{Action: "ADD", Keyword: "MJ宇宙", Meaning: "MJ蜘蛛侠二创", ReplyStyle: "工地盒饭"}}, maxMemeEntries); err != nil {
+	store, err := OpenStore(testDSN(t))
+	if err != nil {
 		t.Fatal(err)
 	}
-	spec := testDecisionSpec("测试人格", memesPath, 40, 8192, 4)
+	defer store.Close()
+	if _, _, _, err := store.MergeMemes("social", []memeOp{{Action: "ADD", Keyword: "MJ宇宙", Meaning: "MJ蜘蛛侠二创", ReplyStyle: "工地盒饭"}}, maxMemeEntries); err != nil {
+		t.Fatal(err)
+	}
+	spec := testDecisionSpec("测试人格", true, 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "又刷到MJ宇宙了"}}}
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, msgs []Message, tools []ToolDefinition) (Message, error) {
 		if len(tools) != 3 {
@@ -749,16 +757,19 @@ func TestSocialMemeHitSkipsMandatoryLookup(t *testing.T) {
 		return ToolResult{}, nil
 	})
 	registerTestTool(t, reg, socialSaveMemeToolName, func(context.Context, json.RawMessage) (ToolResult, error) { return ToolResult{}, nil })
-	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, &toolTask{store: store, agentName: "social"}, nil)
 	if status != "ok" || d.Action != "say" || d.Text != "工地盒饭78一份" {
 		t.Fatalf("unexpected result: status=%s d=%+v", status, d)
 	}
 }
 
 func TestSocialMustLookupNudgesPlainText(t *testing.T) {
-	dir := t.TempDir()
-	memesPath := filepath.Join(dir, "memes.json")
-	spec := testDecisionSpec("测试人格", memesPath, 40, 8192, 4)
+	store, err := OpenStore(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	spec := testDecisionSpec("测试人格", true, 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "这是什么新梗"}}}
 	var step int
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, _ []Message, tools []ToolDefinition) (Message, error) {
@@ -795,16 +806,19 @@ func TestSocialMustLookupNudgesPlainText(t *testing.T) {
 	reg := NewRegistry()
 	registerTestTool(t, reg, socialMoegirlToolName, func(context.Context, json.RawMessage) (ToolResult, error) { return ToolResult{Content: "未收录"}, nil })
 	registerTestTool(t, reg, socialSaveMemeToolName, func(context.Context, json.RawMessage) (ToolResult, error) { return ToolResult{}, nil })
-	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, &toolTask{store: store, agentName: "social"}, nil)
 	if status != "ok" || d.Action != "silent" || step != 3 {
 		t.Fatalf("unexpected result: status=%s d=%+v step=%d", status, d, step)
 	}
 }
 
 func TestSocialMustLookupRejectsEarlyDecision(t *testing.T) {
-	dir := t.TempDir()
-	memesPath := filepath.Join(dir, "memes.json")
-	spec := testDecisionSpec("测试人格", memesPath, 40, 8192, 4)
+	store, err := OpenStore(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	spec := testDecisionSpec("测试人格", true, 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "这个梗没听过"}}}
 	var step int
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, msgs []Message, _ []ToolDefinition) (Message, error) {
@@ -849,14 +863,14 @@ func TestSocialMustLookupRejectsEarlyDecision(t *testing.T) {
 	reg := NewRegistry()
 	registerTestTool(t, reg, socialMoegirlToolName, func(context.Context, json.RawMessage) (ToolResult, error) { return ToolResult{Content: "未收录"}, nil })
 	registerTestTool(t, reg, socialSaveMemeToolName, func(context.Context, json.RawMessage) (ToolResult, error) { return ToolResult{}, nil })
-	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, &toolTask{store: store, agentName: "social"}, nil)
 	if status != "ok" || d.Action != "silent" || step != 3 {
 		t.Fatalf("unexpected result: status=%s d=%+v step=%d", status, d, step)
 	}
 }
 
 func TestSocialConfiguredMaxToolSteps(t *testing.T) {
-	spec := testDecisionSpec("测试人格", "", 40, 8192, 1)
+	spec := testDecisionSpec("测试人格", false, 40, 8192, 1)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "查一下"}}}
 	var step int
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, _ []Message, tools []ToolDefinition) (Message, error) {
@@ -1080,7 +1094,6 @@ func TestSocialSkillAssetsAndScriptExecution(t *testing.T) {
 		}
 	}()
 
-	memesPath := filepath.Join(t.TempDir(), "memes.json")
 	spec := AgentSpec{
 		Name:   "social",
 		Prompt: "测试人格",
@@ -1095,7 +1108,6 @@ func TestSocialSkillAssetsAndScriptExecution(t *testing.T) {
 			Memes:          true,
 			MemeLookupGate: true,
 		},
-		MemesPath: memesPath,
 	}
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "档位停小南梁"}}}
 
@@ -1212,17 +1224,20 @@ func TestSocialSkillAssetsAndScriptExecution(t *testing.T) {
 }
 
 func TestSocialBudgetTrimsOldMemesAndReportsOversizeDetail(t *testing.T) {
-	dir := t.TempDir()
-	memesPath := filepath.Join(dir, "memes.json")
+	store, err := OpenStore(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
 	hugeMeaning := strings.Repeat("很长的旧梗解释说明", 120)
-	if _, _, _, err := mergeMemes(memesPath, []memeOp{
+	if _, _, _, err := store.MergeMemes("social", []memeOp{
 		{Action: "ADD", Keyword: "旧梗", Meaning: hugeMeaning, ReplyStyle: "旧接法"},
 	}, maxMemeEntries); err != nil {
 		t.Fatal(err)
 	}
 
 	// Budget is large enough for sys + tools + 1 new line, but too small if old history + huge meme stay attached.
-	spec := testDecisionSpec("测试人格", memesPath, 40, 2600, 4)
+	spec := testDecisionSpec("测试人格", true, 40, 2600, 4)
 	batch := socialBatch{Lines: []socialLine{
 		{Number: 1, New: false, Text: "早前提过一次旧梗"},
 		{Number: 2, New: true, Text: "现在只发个问号?"},
@@ -1234,13 +1249,13 @@ func TestSocialBudgetTrimsOldMemesAndReportsOversizeDetail(t *testing.T) {
 		}
 		return Message{Role: "assistant", Content: `{"action":"silent"}`}, nil
 	}}
-	_, status := spec.Decide(t.Context(), model, Preset{Model: "social"}, batch, nil, Config{}, nil, nil)
+	_, status := spec.Decide(t.Context(), model, Preset{Model: "social"}, batch, nil, Config{}, &toolTask{store: store, agentName: "social"}, nil)
 	if status != "ok" || len(gotBatch.Lines) != 1 || len(gotBatch.MatchedMemes) != 0 {
 		t.Fatalf("expected old line and its meme to be trimmed instead of oversize, got status=%s batch=%+v", status, gotBatch)
 	}
 
 	// Tiny budget triggers oversize with detailed diagnostic breakdown.
-	tinySpec := testDecisionSpec("测试人格", "", 40, 200, 4)
+	tinySpec := testDecisionSpec("测试人格", false, 40, 200, 4)
 	d, status := tinySpec.Decide(t.Context(), model, Preset{Model: "social"}, socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "hi"}}}, nil, Config{}, nil, nil)
 	if status != "oversize" || !strings.Contains(d.errDetail, "budget=200") || !strings.Contains(d.errDetail, "sys=") || !strings.Contains(d.errDetail, "tools=") || !strings.Contains(d.errDetail, "user=") {
 		t.Fatalf("expected oversize with byte breakdown, got status=%s detail=%q", status, d.errDetail)
@@ -1248,7 +1263,7 @@ func TestSocialBudgetTrimsOldMemesAndReportsOversizeDetail(t *testing.T) {
 }
 
 func TestSocialPlainTextAfterToolNudgesToSubmitDecision(t *testing.T) {
-	spec := testDecisionSpec("测试人格", "", 100, 16384, 6)
+	spec := testDecisionSpec("测试人格", false, 100, 16384, 6)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "用 bili-video-reader 读一下"}}}
 
 	var step int
