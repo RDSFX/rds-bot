@@ -131,7 +131,13 @@ func (s AgentSpec) HasWorkspaceTools() bool {
 	return cap.FileTools || cap.AttachFile || cap.RunSkill || cap.Shell
 }
 
-func (s AgentSpec) ResolvePreset(cfg Config, sessionPresetID string) (Preset, bool) {
+func (s AgentSpec) ResolvePreset(cfg Config, overridePresetID string) (Preset, bool) {
+	if overridePresetID != "" {
+		if p, ok := cfg.Presets[overridePresetID]; ok {
+			return p, true
+		}
+		return Preset{}, false
+	}
 	if s.Config.Provider != "" && s.Config.Model != "" {
 		if p, ok := cfg.ChatProviders[s.Config.Provider]; ok {
 			return presetFor(p, ModelInfo{
@@ -147,12 +153,6 @@ func (s AgentSpec) ResolvePreset(cfg Config, sessionPresetID string) (Preset, bo
 	}
 	if s.Preset.Model != "" {
 		return s.Preset, true
-	}
-	if sessionPresetID != "" {
-		if p, ok := cfg.Presets[sessionPresetID]; ok {
-			return p, true
-		}
-		return Preset{}, false
 	}
 	if cfg.DefaultModelID != "" {
 		if p, ok := cfg.Presets[cfg.DefaultModelID]; ok {
@@ -244,7 +244,7 @@ func (c *Config) loadSingleAgent(name, dir string) (AgentSpec, error) {
 	}
 	cfg := spec.Config
 	if cfg.RequestSeconds < 0 || cfg.RequestSeconds > 300 ||
-		cfg.MaxSteps < 0 || cfg.MaxSteps > 20 ||
+		cfg.MaxSteps < 0 ||
 		(cfg.ContextBytes != 0 && (cfg.ContextBytes < 1024 || cfg.ContextBytes > 1048576)) ||
 		cfg.WindowMessages < 0 || cfg.WindowMessages > 500 ||
 		cfg.ReplyChunkChars < 0 || cfg.ReplyChunkChars > 10000 ||
@@ -252,17 +252,17 @@ func (c *Config) loadSingleAgent(name, dir string) (AgentSpec, error) {
 		cfg.MaxRepliesPerMinute < 0 || cfg.MaxRepliesPerMinute > 60 {
 		return spec, fmt.Errorf("Agent %s config.json 参数范围不正确", name)
 	}
-	if cfg.Provider != "" || cfg.Model != "" {
-		p, ok := c.ChatProviders[cfg.Provider]
-		if !ok || strings.TrimSpace(cfg.Model) == "" {
-			return spec, fmt.Errorf("Agent %s 需要有效的 provider 和 model（或同时留空以跟随会话模型）", name)
-		}
-		spec.Preset = presetFor(p, ModelInfo{
-			Provider: cfg.Provider,
-			Name:     cfg.Model,
-			ID:       stableModelID(cfg.Provider, cfg.Model),
-		})
+	spec.Config.Provider = strings.TrimSpace(cfg.Provider)
+	spec.Config.Model = strings.TrimSpace(cfg.Model)
+	p, ok := c.ChatProviders[spec.Config.Provider]
+	if spec.Config.Provider == "" || spec.Config.Model == "" || !ok {
+		return spec, fmt.Errorf("Agent %s 必须配置非空且有效的 provider 和 model", name)
 	}
+	spec.Preset = presetFor(p, ModelInfo{
+		Provider: spec.Config.Provider,
+		Name:     spec.Config.Model,
+		ID:       stableModelID(spec.Config.Provider, spec.Config.Model),
+	})
 	promptPath := filepath.Join(dir, "prompt.md")
 	rawPrompt, err := os.ReadFile(promptPath)
 	if err != nil {

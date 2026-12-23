@@ -43,7 +43,8 @@ BEGIN
 END
 $$;
 
--- 1. 升级 tasks 表：补充 route 与 agent 字段并回填历史数据
+-- 1. 升级 sessions 与 tasks 表：补充 agent_presets / route / agent 字段并回填历史数据
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS agent_presets TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS route TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS agent TEXT NOT NULL DEFAULT '';
 

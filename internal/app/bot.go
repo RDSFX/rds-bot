@@ -37,11 +37,19 @@ type session struct {
 	generation    int64
 	epoch         int64
 	preset        string
+	agentPresets  map[string]string
 	queue         chan job
 	cancel        context.CancelFunc
 	running       bool
 	busy          *job
 	socialWaiting bool
+}
+
+func (s *session) agentPreset(name string) string {
+	if s == nil || s.agentPresets == nil {
+		return ""
+	}
+	return s.agentPresets[name]
 }
 type job struct {
 	incoming      Incoming
@@ -250,7 +258,11 @@ func (b *Bot) Receive(m Incoming) error {
 		if len(b.sessions) >= b.cfg.Limits.Sessions {
 			return b.reject(id, m, "活跃会话达到上限")
 		}
-		s = &session{key: m.Key(), generation: generation, preset: preset, queue: make(chan job, b.cfg.Limits.Queue)}
+		agentPresets, apErr := b.store.SessionAgentPresets(m.Key())
+		if apErr != nil {
+			return apErr
+		}
+		s = &session{key: m.Key(), generation: generation, preset: preset, agentPresets: agentPresets, queue: make(chan job, b.cfg.Limits.Queue)}
 		b.sessions[m.Key()] = s
 		b.workers.Add(1)
 		go b.runSession(s)
@@ -488,7 +500,7 @@ func (b *Bot) runJob(s *session, j job) {
 		return
 	}
 	if name == "/provider" {
-		text, changed, err := b.providerCommand(ctx, s, preset, arg)
+		text, changed, err := b.providerCommand(ctx, s, j.incoming, preset, arg)
 		level := "info"
 		if err != nil {
 			level = "error"
@@ -534,19 +546,29 @@ func (b *Bot) runJob(s *session, j job) {
 
 	var p Preset
 	var ok bool
-	usedPresetID := preset
-	if spec.Config.Provider != "" && spec.Config.Model != "" || spec.Preset.Model != "" {
-		p, ok = spec.ResolvePreset(cfg, preset)
+	b.mu.Lock()
+	overrideID := s.agentPreset(spec.Name)
+	curPresets := b.cfg.Presets
+	b.mu.Unlock()
+	usedPresetID := overrideID
+	if overrideID != "" {
+		p, ok = curPresets[overrideID]
+		if !ok {
+			b.record(b.store.Status(j.taskID, "failed", fmt.Errorf("Agent %s 当前切换的模型 ID %s 已从配置移除，请使用 /provider refresh 更新目录或 /provider %s reset 恢复默认", spec.Name, overrideID, spec.Name), false), j.taskID)
+			b.send(s, j, fmt.Sprintf("Agent %s 当前模型已从列表移除，请使用 /provider refresh 刷新或 /provider %s reset 恢复默认", spec.Name, spec.Name), nil)
+			return
+		}
+	} else if spec.Config.Provider != "" && spec.Config.Model != "" || spec.Preset.Model != "" {
+		p, ok = spec.ResolvePreset(cfg, "")
 		usedPresetID = p.ID
 	} else {
+		usedPresetID = preset
 		if preset == "" {
 			b.record(b.store.Status(j.taskID, "failed", fmt.Errorf("尚未获取可用模型"), false), j.taskID)
 			b.send(s, j, "当前没有已缓存的模型，请先发送 /provider refresh，再用 /provider <ID> 选择模型", nil)
 			return
 		}
-		b.mu.Lock()
-		p, ok = b.cfg.Presets[preset]
-		b.mu.Unlock()
+		p, ok = curPresets[preset]
 		if !ok {
 			b.record(b.store.Status(j.taskID, "failed", fmt.Errorf("模型 ID %s 已从配置移除，请使用 /provider refresh 更新目录", preset), false), j.taskID)
 			b.send(s, j, "当前模型已从列表移除，请使用 /provider refresh 刷新", nil)
@@ -809,7 +831,30 @@ func (b *Bot) applyControl(s *session, j *job, reset bool) error {
 	return nil
 }
 
-func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg string) (string, bool, error) {
+func defaultProviderTargetAgent(cfg Config, m Incoming) string {
+	if m.Kind == "private" {
+		if spec, ok := cfg.PrivateAgent(); ok {
+			return spec.Name
+		}
+	} else {
+		if spec, ok := cfg.MentionAgent(m.ChatID); ok {
+			return spec.Name
+		}
+		if spec, ok := cfg.AmbientAgent(m.ChatID); ok {
+			return spec.Name
+		}
+	}
+	if spec, ok := cfg.AgentByName("task"); ok {
+		return spec.Name
+	}
+	if names := cfg.AgentNames(); len(names) > 0 {
+		return names[0]
+	}
+	return ""
+}
+
+func (b *Bot) providerCommand(ctx context.Context, s *session, incoming Incoming, current, arg string) (string, bool, error) {
+	arg = strings.TrimSpace(arg)
 	if arg == "refresh" {
 		cfg := b.configSnapshot()
 		names, err := cfg.ProviderNames()
@@ -874,6 +919,12 @@ func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg stri
 		if _, available := b.cfg.Presets[s.preset]; !available && b.cfg.DefaultModelID != "" {
 			needSetPreset = b.cfg.DefaultModelID
 		}
+		var staleAgents []string
+		for agentName, id := range s.agentPresets {
+			if _, available := b.cfg.Presets[id]; !available {
+				staleAgents = append(staleAgents, agentName)
+			}
+		}
 		chosen := s.preset
 		dir := b.cfg.Directory
 		var modelsCopy map[string]ModelInfo
@@ -892,6 +943,13 @@ func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg stri
 				b.mu.Unlock()
 			}
 		}
+		for _, agentName := range staleAgents {
+			if err = b.store.SetAgentPreset(s.key, agentName, ""); err == nil {
+				b.mu.Lock()
+				delete(s.agentPresets, agentName)
+				b.mu.Unlock()
+			}
+		}
 		if dir != "" {
 			if writeErr := writeListedModelsYAML(filepath.Join(dir, "listed_models.yaml"), modelsCopy); writeErr != nil {
 				failures = append(failures, "listed_models.yaml: "+writeErr.Error())
@@ -907,38 +965,105 @@ func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg stri
 		return summary, false, nil
 	}
 	if arg != "" {
+		fields := strings.Fields(arg)
+		if len(fields) > 2 {
+			return "用法：/provider [Agent名] <序号|ID|reset> 或 /provider refresh", false, nil
+		}
 		b.mu.Lock()
-		targetID := arg
-		p, ok := b.cfg.Presets[targetID]
+		cfg := b.cfg
+		defaultAgent := defaultProviderTargetAgent(cfg, incoming)
+		var targetAgent, targetSpec string
+		if len(fields) == 2 {
+			targetAgent = fields[0]
+			targetSpec = fields[1]
+			if _, exists := cfg.AgentByName(targetAgent); !exists {
+				agentNames := cfg.AgentNames()
+				b.mu.Unlock()
+				return fmt.Sprintf("未知 Agent：%s。可用 Agent：%s。", targetAgent, strings.Join(agentNames, ", ")), false, nil
+			}
+		} else {
+			if _, isAgent := cfg.AgentByName(fields[0]); isAgent {
+				_, isModelID := cfg.Presets[fields[0]]
+				_, isIdx := strconv.Atoi(fields[0])
+				if !isModelID && isIdx != nil {
+					b.mu.Unlock()
+					return fmt.Sprintf("请指定模型序号或 ID，例如：/provider %s <序号|ID>（或 /provider %s reset 恢复默认）。", fields[0], fields[0]), false, nil
+				}
+			}
+			targetAgent = defaultAgent
+			targetSpec = fields[0]
+		}
+
+		if strings.EqualFold(targetSpec, "reset") || strings.EqualFold(targetSpec, "default") {
+			if targetAgent == "" {
+				b.mu.Unlock()
+				return "未找到可恢复默认模型的 Agent。", false, nil
+			}
+			spec, _ := cfg.AgentByName(targetAgent)
+			if err := b.store.SetAgentPreset(s.key, targetAgent, ""); err != nil {
+				b.mu.Unlock()
+				return "", false, err
+			}
+			delete(s.agentPresets, targetAgent)
+			defP, hasDef := spec.ResolvePreset(cfg, "")
+			b.mu.Unlock()
+			if hasDef {
+				return fmt.Sprintf("已将 Agent %s 恢复默认模型（%s/%s）", targetAgent, defP.Provider, defP.Model), true, nil
+			}
+			return fmt.Sprintf("已清除 Agent %s 的会话模型覆盖。", targetAgent), true, nil
+		}
+
+		targetID := targetSpec
+		p, ok := cfg.Presets[targetID]
 		if !ok {
-			if idx, convErr := strconv.Atoi(arg); convErr == nil && idx >= 1 {
-				displayed, dispErr := displayModelsFromConfig(b.cfg)
+			if idx, convErr := strconv.Atoi(targetSpec); convErr == nil && idx >= 1 {
+				displayed, dispErr := displayModelsFromConfig(cfg)
 				if dispErr != nil {
 					b.mu.Unlock()
 					return "", false, dispErr
 				}
 				if idx <= len(displayed) {
 					targetID = displayed[idx-1].ID
-					p, ok = b.cfg.Presets[targetID]
+					p, ok = cfg.Presets[targetID]
 				}
 			}
 		}
 		if !ok {
 			b.mu.Unlock()
-			return "未知模型 ID：" + arg + "。请发送 /provider 查看列表。", false, nil
+			return "未知模型 ID：" + targetSpec + "。请发送 /provider 查看列表。", false, nil
 		}
-		if err := b.store.SetPreset(s.key, targetID); err != nil {
-			b.mu.Unlock()
-			return "", false, err
+		if targetAgent != "" {
+			if err := b.store.SetAgentPreset(s.key, targetAgent, targetID); err != nil {
+				b.mu.Unlock()
+				return "", false, err
+			}
+			if s.agentPresets == nil {
+				s.agentPresets = make(map[string]string)
+			}
+			s.agentPresets[targetAgent] = targetID
 		}
-		s.preset = targetID
+		if targetAgent == "" || targetAgent == defaultAgent {
+			if err := b.store.SetPreset(s.key, targetID); err != nil {
+				b.mu.Unlock()
+				return "", false, err
+			}
+			s.preset = targetID
+		}
 		b.mu.Unlock()
-		return fmt.Sprintf("已切换到 %s（%s）", targetID, p.Provider+"/"+p.Model), true, nil
+		if targetAgent != "" {
+			return fmt.Sprintf("已将 Agent %s 切换到 %s（%s/%s）", targetAgent, targetID, p.Provider, p.Model), true, nil
+		}
+		return fmt.Sprintf("已切换到 %s（%s/%s）", targetID, p.Provider, p.Model), true, nil
 	}
 	b.mu.Lock()
+	cfg := b.cfg
 	selected := s.preset
-	selectedPreset, hasSelected := b.cfg.Presets[selected]
-	displayed, dispErr := displayModelsFromConfig(b.cfg)
+	selectedPreset, hasSelected := cfg.Presets[selected]
+	agentOverrides := make(map[string]string, len(s.agentPresets))
+	for k, v := range s.agentPresets {
+		agentOverrides[k] = v
+	}
+	displayed, dispErr := displayModelsFromConfig(cfg)
 	b.mu.Unlock()
 	if dispErr != nil {
 		return "", false, dispErr
@@ -946,11 +1071,40 @@ func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg stri
 	if len(displayed) == 0 {
 		return "暂无模型缓存。请发送 /provider refresh 获取模型列表。", false, nil
 	}
-	currentLine := "当前模型 ID：" + selected
-	if hasSelected {
-		currentLine = fmt.Sprintf("当前模型：%s/%s（%s）", selectedPreset.Provider, selectedPreset.Model, selected)
+
+	activeIDs := map[string]bool{}
+	var lines []string
+	agentNames := cfg.AgentNames()
+	if len(agentNames) > 0 {
+		lines = append(lines, "当前各 Agent 模型：")
+		for _, aName := range agentNames {
+			spec := cfg.Agents[aName]
+			if ovID := agentOverrides[aName]; ovID != "" {
+				if p, ok := cfg.Presets[ovID]; ok {
+					activeIDs[ovID] = true
+					lines = append(lines, fmt.Sprintf("- %s: %s/%s（已切换 %s）", aName, p.Provider, p.Model, ovID))
+				} else {
+					lines = append(lines, fmt.Sprintf("- %s: %s（已失效）", aName, ovID))
+				}
+			} else if p, ok := spec.ResolvePreset(cfg, ""); ok {
+				activeIDs[p.ID] = true
+				lines = append(lines, fmt.Sprintf("- %s: %s/%s（默认）", aName, p.Provider, p.Model))
+			} else if hasSelected {
+				activeIDs[selected] = true
+				lines = append(lines, fmt.Sprintf("- %s: %s/%s（%s）", aName, selectedPreset.Provider, selectedPreset.Model, selected))
+			} else {
+				lines = append(lines, fmt.Sprintf("- %s: 未配置", aName))
+			}
+		}
+	} else {
+		currentLine := "当前模型 ID：" + selected
+		if hasSelected {
+			activeIDs[selected] = true
+			currentLine = fmt.Sprintf("当前模型：%s/%s（%s）", selectedPreset.Provider, selectedPreset.Model, selected)
+		}
+		lines = append(lines, currentLine)
 	}
-	lines := []string{currentLine, "可用模型："}
+	lines = append(lines, "可用模型：")
 	lastProvider := ""
 	for i, model := range displayed {
 		if model.Provider != lastProvider {
@@ -958,12 +1112,12 @@ func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg stri
 			lastProvider = model.Provider
 		}
 		marker := " "
-		if model.ID == selected {
+		if activeIDs[model.ID] {
 			marker = "*"
 		}
 		lines = append(lines, fmt.Sprintf("%s %d  %s", marker, i+1, model.Name))
 	}
-	lines = append(lines, "使用 /provider <序号|ID> 切换。使用 /provider refresh 更新缓存。")
+	lines = append(lines, "使用 /provider <Agent名> <序号|ID> 切换指定 Agent 模型（省略 Agent 名默认切换当前对话 Agent）；/provider <Agent名> reset 恢复默认；/provider refresh 更新缓存。")
 	return strings.Join(lines, "\n"), false, nil
 }
 
@@ -971,8 +1125,9 @@ func helpText() string {
 	return strings.Join([]string{
 		"可用指令：",
 		"/help — 查看指令说明",
-		"/provider — 查看可选模型列表与当前模型",
-		"/provider <序号|ID> — 切换当前会话模型（需管理员）",
+		"/provider — 查看各 Agent 当前模型与可选模型列表",
+		"/provider [Agent名] <序号|ID> — 切换指定或当前对话 Agent 模型（需管理员）",
+		"/provider <Agent名> reset — 恢复指定 Agent 的默认模型（需管理员）",
 		"/provider refresh — 刷新模型缓存并同步 listed_models.yaml（需管理员）",
 		"/stop — 停止当前会话正在执行的任务（需管理员）",
 		"/new — 开启新会话并重置当前群社交上下文（需管理员）",

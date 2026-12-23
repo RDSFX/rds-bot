@@ -29,7 +29,7 @@
 - [.agent/](.config/.agent/)：**多 Agent 路由与配置中心**：
   - [routing.json](.config/.agent/routing.json)：配置私聊（`private`）、群聊 `@Bot`/引用 Bot（`mention`）和群聊非 `@` 旁听（`ambient`）默认走的 Agent，并支持按群号（`groups`）单独覆盖。
   - 每个子文件夹（如 [task/](.config/.agent/task/)、[social/](.config/.agent/social/)）是一个独立设计的 Agent，包含：
-    - `config.json`：基本参数配置（专属模型或留空跟随 `/provider`、超时、步数、上下文预算、字数上限、限流与影子模式等）。
+    - `config.json`：基本参数配置（必填默认供应商与模型、超时、不限最高次数的步数配置、上下文预算、字数上限、限流与影子模式等）。
     - `capabilities.json`：公共能力开关配置（执行模式、引用/语音/识图、联网/萌娘/短码/时间/回溯、技能/文件/附件/Shell、梗库等）。
     - `prompt.md`：该 Agent 的专属系统提示词（决定人格与回复风格）。
     - 可选模板文件（如 `02_nightly_review_prompt.md`，用于每日 03:00 夜间复盘更新数据库 `memes` 梗库表）。
@@ -80,9 +80,10 @@ go run ./cmd/bot -config .config
 | 指令 | 行为 |
 | --- | --- |
 | `/help` | 查看全部可用指令说明 |
-| `/provider` | 优先按 `listed_models_manual.yaml` 展示模型列表，不存在时展示 `listed_models.yaml`，编号 `1, 2, 3...` |
-| `/provider refresh` | 管理员逐个刷新聊天渠道缓存（单渠道超时 20 秒），同步更新 `listed_models.yaml` 并刷新各 Agent 绑定渠道的密钥/地址 |
-| `/provider <ID>` | 管理员切换当前会话模型（支持列表编号或稳定哈希 ID；对未固定 `provider`/`model` 的 Agent 生效） |
+| `/provider` | 查看各 Agent 当前模型（默认 / 已切换），并优先按 `listed_models_manual.yaml` 展示模型列表（不存在时展示 `listed_models.yaml`，编号 `1, 2, 3...`） |
+| `/provider refresh` | 管理员逐个刷新聊天渠道缓存（单渠道超时 20 秒），同步更新 `listed_models.yaml`、刷新各 Agent 绑定渠道的密钥/地址并清理失效的会话模型覆盖 |
+| `/provider [Agent名] <序号\|ID>` | 管理员按会话切换指定 Agent 的模型（支持列表编号或稳定哈希 ID；省略 Agent 名时默认切换当前聊天的主路由 Agent，持久化至 `sessions.agent_presets`） |
+| `/provider <Agent名> reset` | 管理员将当前会话指定 Agent 恢复为该 Agent 在 `config.json` 中配置的默认模型（也可写 `default`） |
 | `/stop` | 管理员停止当前会话执行并清空等待队列 |
 | `/new` | 管理员开始新会话（保留当前模型，同步重置本群社交上下文代数） |
 | `/meme list` / `/meme del <关键词>` | 管理员查看或删除当前聊天对应 Agent 在数据库 `memes` 表中的梗库条目 |

@@ -77,7 +77,11 @@ func (b *Bot) admitDecisionLocked(m Incoming, route string, spec AgentSpec) erro
 			b.logger.Warn("活跃会话达到上限，跳过决策消息", "agent", spec.Name, "route", route, "session", m.Key(), "message_id", m.ID)
 			return nil
 		}
-		s = &session{key: m.Key(), generation: generation, preset: preset, queue: make(chan job, b.cfg.Limits.Queue)}
+		agentPresets, apErr := b.store.SessionAgentPresets(m.Key())
+		if apErr != nil {
+			return apErr
+		}
+		s = &session{key: m.Key(), generation: generation, preset: preset, agentPresets: agentPresets, queue: make(chan job, b.cfg.Limits.Queue)}
 		b.sessions[m.Key()] = s
 		b.workers.Add(1)
 		go b.runSession(s)
@@ -230,9 +234,9 @@ func (b *Bot) runDecisionJob(ctx context.Context, s *session, j job, preloadedQu
 		spec = latest
 	}
 	b.mu.Lock()
-	sessionPreset := s.preset
+	overrideID := s.agentPreset(spec.Name)
 	b.mu.Unlock()
-	p, _ := spec.ResolvePreset(cfg, sessionPreset)
+	p, _ := spec.ResolvePreset(cfg, overrideID)
 
 	var modelClient ModelClient
 	var httpClient *http.Client

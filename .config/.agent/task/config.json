@@ -1,7 +1,7 @@
 {
   "description": "通用任务助手，处理私聊与群聊 @Bot 的问答、检索、识图与技能执行",
-  "provider": "",
-  "model": "",
+  "provider": "o_deepseek",
+  "model": "deepseek-flash",
   "request_seconds": 60,
   "max_steps": 8,
   "context_bytes": 131072,

@@ -583,7 +583,7 @@ func TestConfigUTF8ValidationAndDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(filepath.Join(agentDir, "routing.json"), map[string]any{"private": "task", "mention": "task", "ambient": ""})
-	write(filepath.Join(taskDir, "config.json"), map[string]any{})
+	write(filepath.Join(taskDir, "config.json"), map[string]any{"provider": "test", "model": "demo-model"})
 	write(filepath.Join(taskDir, "capabilities.json"), map[string]any{"quote": true, "audio": true, "vision": true})
 	if err := os.WriteFile(filepath.Join(taskDir, "prompt.md"), []byte("system prompt"), 0600); err != nil {
 		t.Fatal(err)

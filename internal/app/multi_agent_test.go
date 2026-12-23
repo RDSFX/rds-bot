@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,7 +38,7 @@ func TestMultiAgentConfigRoutingAndOverrides(t *testing.T) {
 	writeJSON(filepath.Join(chatDir, "demo.json"), map[string]any{"base_url": "http://127.0.0.1:8080/v1", "api_key": "k"})
 	writeJSON(filepath.Join(providerDir, "default.json"), map[string]any{"chat": "demo"})
 
-	writeJSON(filepath.Join(agentRoot, "task", "config.json"), map[string]any{"request_seconds": 45})
+	writeJSON(filepath.Join(agentRoot, "task", "config.json"), map[string]any{"provider": "demo", "model": "chat", "request_seconds": 45, "max_steps": 200})
 	writeJSON(filepath.Join(agentRoot, "task", "capabilities.json"), map[string]any{"quote": true, "current_time": true})
 	_ = os.WriteFile(filepath.Join(agentRoot, "task", "prompt.md"), []byte("你是任务助手"), 0600)
 
@@ -99,10 +100,144 @@ func TestMultiAgentConfigRoutingAndOverrides(t *testing.T) {
 		t.Fatalf("unexpected coder tools: %+v", regs["coder"].Definitions())
 	}
 
+	// Verify max_steps=200 (no upper cap) loaded cleanly.
+	if cfg.Agents["task"].Config.MaxSteps != 200 {
+		t.Fatalf("expected max_steps=200, got %d", cfg.Agents["task"].Config.MaxSteps)
+	}
+
+	// Negative max_steps must fail validation.
+	writeJSON(filepath.Join(agentRoot, "task", "config.json"), map[string]any{"provider": "demo", "model": "chat", "max_steps": -1})
+	if _, err := LoadConfig(dir); err == nil {
+		t.Fatal("expected negative max_steps error")
+	}
+
+	// Empty provider or model must fail validation.
+	writeJSON(filepath.Join(agentRoot, "task", "config.json"), map[string]any{"provider": "", "model": "chat"})
+	if _, err := LoadConfig(dir); err == nil {
+		t.Fatal("expected empty provider error")
+	}
+	writeJSON(filepath.Join(agentRoot, "task", "config.json"), map[string]any{"provider": "demo", "model": ""})
+	if _, err := LoadConfig(dir); err == nil {
+		t.Fatal("expected empty model error")
+	}
+	writeJSON(filepath.Join(agentRoot, "task", "config.json"), map[string]any{"provider": "demo", "model": "chat"})
+
 	// Unknown agent reference in routing.json must fail validation.
 	writeJSON(filepath.Join(agentRoot, "routing.json"), map[string]any{"private": "ghost", "mention": "task", "ambient": ""})
 	if _, err := LoadConfig(dir); err == nil {
 		t.Fatal("expected unknown agent reference error")
+	}
+}
+
+func TestProviderPerAgentSwitchingAndReset(t *testing.T) {
+	dir := t.TempDir()
+	c := testConfig()
+	c.Directory = dir
+	c.ChatProviders = map[string]ProviderConfig{"test": {BaseURL: "https://example.invalid"}}
+	idFlash := stableModelID("test", "model-flash")
+	idPro := stableModelID("test", "model-pro")
+	c.Models = map[string]ModelInfo{
+		idFlash: {ID: idFlash, Provider: "test", Name: "model-flash"},
+		idPro:   {ID: idPro, Provider: "test", Name: "model-pro"},
+	}
+	c.Presets = map[string]Preset{
+		idFlash: {ID: idFlash, Provider: "test", Model: "model-flash"},
+		idPro:   {ID: idPro, Provider: "test", Model: "model-pro"},
+	}
+	c.DefaultModelID = idFlash
+	if err := writeListedModelsYAML(filepath.Join(dir, "listed_models.yaml"), c.Models); err != nil {
+		t.Fatal(err)
+	}
+
+	amb := "social"
+	c.Agents = map[string]AgentSpec{
+		"task": {
+			Name:   "task",
+			Prompt: "TASK",
+			Config: AgentBasicConfig{Provider: "test", Model: "model-flash", MaxSteps: 3},
+			Preset: c.Presets[idFlash],
+		},
+		"social": {
+			Name:         "social",
+			Prompt:       "SOCIAL",
+			Config:       AgentBasicConfig{Provider: "test", Model: "model-flash", ContextBytes: 8192, RequestSeconds: 5, MaxSteps: 3, MaxReplyChars: 40, MaxRepliesPerMinute: 10},
+			Capabilities: AgentCapabilities{DecisionMode: true},
+			Preset:       c.Presets[idFlash],
+		},
+	}
+	c.Routing = AgentRouting{
+		Private: "task",
+		Mention: "task",
+		Groups:  map[string]GroupRouteOverride{"group": {Ambient: &amb}},
+	}
+
+	seenModels := make(chan string, 10)
+	model := fakeModel{fn: func(_ context.Context, p Preset, msgs []Message) (Message, error) {
+		seenModels <- p.Model
+		if strings.Contains(textContent(msgs[0].Content), "SOCIAL") {
+			var batch socialBatch
+			_ = json.Unmarshal([]byte(textContent(msgs[1].Content)), &batch)
+			last := batch.Lines[len(batch.Lines)-1]
+			return Message{Role: "assistant", Content: fmt.Sprintf(`{"action":"say","target":%d,"text":"ok-%s"}`, last.Number, p.Model)}, nil
+		}
+		return Message{Role: "assistant", Content: "task:" + p.Model}, nil
+	}}
+
+	b, store, tr := setupBot(t, c, model)
+	groupAdmin := func(id, text string) Incoming {
+		return Incoming{SelfID: "bot", ID: id, Kind: "group", ChatID: "group", UserID: "admin", Name: "Admin", Text: text}
+	}
+
+	// 1. /provider shows per-Agent default models.
+	receive(t, b, groupAdmin("p1", "/provider"))
+	listOut := awaitSent(t, tr).Text
+	if !strings.Contains(listOut, "- social: test/model-flash（默认）") || !strings.Contains(listOut, "- task: test/model-flash（默认）") {
+		t.Fatalf("unexpected /provider output:\n%s", listOut)
+	}
+
+	// 2. Switch ONLY social to model #2 (model-pro) via /provider social 2; task stays on model-flash!
+	receive(t, b, groupAdmin("p2", "/provider social 2"))
+	if got := awaitSent(t, tr).Text; !strings.Contains(got, "Agent social") || !strings.Contains(got, "model-pro") {
+		t.Fatalf("unexpected switch reply: %s", got)
+	}
+
+	// Verify DB persistence in sessions.agent_presets.
+	saved, err := store.SessionAgentPresets("bot:group:group")
+	if err != nil || saved["social"] != idPro || saved["task"] != "" {
+		t.Fatalf("unexpected persisted agent_presets: %+v err=%v", saved, err)
+	}
+
+	// 3. Ambient message -> social uses model-pro!
+	receive(t, b, Incoming{SelfID: "bot", ID: "m1", Kind: "group", ChatID: "group", UserID: "u1", Name: "张三", Text: "嗨"})
+	checkDecision(t, store, 1, "sent")
+	awaitSent(t, tr)
+	if got := <-seenModels; got != "model-pro" {
+		t.Fatalf("expected social to use model-pro, got %q", got)
+	}
+
+	// 4. @Bot message -> task still uses its default model-flash!
+	receive(t, b, Incoming{SelfID: "bot", ID: "m2", Kind: "group", ChatID: "group", UserID: "u1", Name: "张三", Text: "问个事", Mention: true})
+	if got := awaitSent(t, tr).Text; got != "task:model-flash" {
+		t.Fatalf("expected task to stay on model-flash, got %q", got)
+	}
+	<-seenModels
+
+	// 5. Unknown agent returns helpful message.
+	receive(t, b, groupAdmin("p3", "/provider ghost 1"))
+	if got := awaitSent(t, tr).Text; !strings.Contains(got, "未知 Agent：ghost") {
+		t.Fatalf("unexpected unknown agent reply: %s", got)
+	}
+
+	// 6. Reset social back to default -> uses model-flash again!
+	receive(t, b, groupAdmin("p4", "/provider social reset"))
+	if got := awaitSent(t, tr).Text; !strings.Contains(got, "恢复默认模型") || !strings.Contains(got, "model-flash") {
+		t.Fatalf("unexpected reset reply: %s", got)
+	}
+	receive(t, b, Incoming{SelfID: "bot", ID: "m3", Kind: "group", ChatID: "group", UserID: "u1", Name: "张三", Text: "再来一句"})
+	checkDecision(t, store, 2, "sent")
+	awaitSent(t, tr)
+	if got := <-seenModels; got != "model-flash" {
+		t.Fatalf("expected social after reset to use model-flash, got %q", got)
 	}
 }
 

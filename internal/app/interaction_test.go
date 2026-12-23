@@ -202,6 +202,7 @@ func TestInteractionResetCancels(t *testing.T) {
 }
 func TestInteractionConfigAndValidation(t *testing.T) {
 	c := testConfig()
+	c.ChatProviders = map[string]ProviderConfig{"demo": {BaseURL: "https://example.com"}}
 	c.Directory = t.TempDir()
 	agentDir := filepath.Join(c.Directory, ".agent")
 	socialDir := filepath.Join(agentDir, "social")
@@ -211,7 +212,7 @@ func TestInteractionConfigAndValidation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(socialDir, "prompt.md"), []byte("群聊"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(socialDir, "config.json"), []byte(`{"shadow_mode":true,"max_reply_chars":80,"context_bytes":4096}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(socialDir, "config.json"), []byte(`{"provider":"demo","model":"flash","shadow_mode":true,"max_reply_chars":80,"context_bytes":4096}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(socialDir, "capabilities.json"), []byte(`{"decision_mode":true}`), 0600); err != nil {
