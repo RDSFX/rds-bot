@@ -246,7 +246,7 @@ func buildReadSkillDescription(skills map[string]skill) string {
 	return "按需读取技能说明，调用技能前先阅读。\n" + strings.Join(names, "\n")
 }
 
-func executeReadSkill(c Config, t *toolTask, skills map[string]skill, b json.RawMessage) (ToolResult, error) {
+func executeReadSkillWithStage(c Config, t *toolTask, skills map[string]skill, b json.RawMessage, stageAssets bool) (ToolResult, error) {
 	var a struct{ Name string }
 	if json.Unmarshal(b, &a) != nil || skills[a.Name].body == "" {
 		return ToolResult{}, fmt.Errorf("未知技能")
@@ -259,7 +259,7 @@ func executeReadSkill(c Config, t *toolTask, skills map[string]skill, b json.Raw
 	} else {
 		note.WriteString("- 无可执行脚本入口（请勿调用 run_command 的 skill 参数）。\n")
 	}
-	if len(s.assets) > 0 && c.Tools.HostTools {
+	if len(s.assets) > 0 && stageAssets {
 		staged, stageErr := stageSkillAssets(c, t, s)
 		if stageErr != nil {
 			return ToolResult{}, fmt.Errorf("准备技能资源失败: %w", stageErr)
@@ -322,129 +322,6 @@ func executeListDir(c Config, t *toolTask, b json.RawMessage) (ToolResult, error
 	return textResult(strings.Join(names, "\n"), nil)
 }
 
-// executeSkillScript runs only registered/discovered skill scripts (never arbitrary shell commands).
-func executeSkillScript(ctx context.Context, c Config, t *toolTask, b json.RawMessage, skills map[string]skill) (ToolResult, error) {
-	if err := t.workspace(c); err != nil {
-		return ToolResult{}, err
-	}
-	root, err := os.OpenRoot(t.dir)
-	if err != nil {
-		return ToolResult{}, err
-	}
-	defer root.Close()
-	safeCfg := c
-	safeCfg.Tools.AllowShell = false
-	return runLocal(ctx, safeCfg, t, root, b, skills)
-}
-
-func registerLocal(r *Registry, c Config) error {
-	skills, err := loadSkills(c.Tools.SkillsDir)
-	if err != nil {
-		return err
-	}
-	if len(skills) > 0 {
-		err = addTool(r, "read_skill", buildReadSkillDescription(skills), `{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}`, func(ctx context.Context, t *toolTask, b json.RawMessage) (ToolResult, error) {
-			return executeReadSkill(c, t, skills, b)
-		})
-		if err != nil {
-			return err
-		}
-	}
-	if !c.Tools.HostTools {
-		return nil
-	}
-	for _, name := range []string{"list_dir", "read_file", "write_file", "attach_file", "run_command"} {
-		desc := map[string]string{
-			"list_dir":    "列出任务目录，根目录用 .",
-			"read_file":   "读取任务目录的 UTF-8 文本",
-			"write_file":  "写入任务目录的 UTF-8 文本，attach 为 true 时发送文件",
-			"attach_file": "将当前任务目录内已存在的图片或文件作为附件发送给用户（最多 8 个相对路径，例如 assets/liang_zi.png）。",
-			"run_command": "运行技能，skill 填技能名，args 只填脚本名之后的参数。当前图片可用 input-1.png 等（先 list_dir）。可用 attach 指定任务目录内要发送的文件列表。",
-		}[name]
-		schema := `{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}`
-		if name == "write_file" {
-			schema = `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"attach":{"type":"boolean"}},"required":["path","content"],"additionalProperties":false}`
-		}
-		if name == "attach_file" {
-			schema = `{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8}},"required":["paths"],"additionalProperties":false}`
-		}
-		if name == "run_command" {
-			properties := `"skill":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"attach":{"type":"array","items":{"type":"string"}}`
-			if c.Tools.AllowShell {
-				if runtime.GOOS == "windows" {
-					desc += " 或用 command 执行 Windows PowerShell 命令（非 bash，请勿使用 ls -la、find /、/dev/null 等 Linux 语法；禁止全盘递归扫描）。"
-				} else {
-					desc += " 或用 command 执行主机 sh 命令。"
-				}
-				properties += `,"command":{"type":"string"}`
-			}
-			schema = `{"type":"object","properties":{` + properties + `},"additionalProperties":false}`
-		}
-		timeout := 120 * time.Second
-		if name == "run_command" {
-			// 生图等长耗时技能可能经历 120s 回源超时（HTTP 524）并触发缩图重试，
-			// 将工具上限放宽至不低于本轮 turn_seconds（仍受整轮上下文时限约束）。
-			timeout = max(timeout, time.Duration(c.Limits.TurnSeconds)*time.Second)
-		}
-		err = addToolWithTimeout(r, name, desc, schema, timeout, func(ctx context.Context, t *toolTask, b json.RawMessage) (ToolResult, error) {
-			if name == "attach_file" {
-				return executeAttachFile(c, t, b)
-			}
-			if name == "list_dir" {
-				return executeListDir(c, t, b)
-			}
-			if err := t.workspace(c); err != nil {
-				return ToolResult{}, err
-			}
-			root, err := os.OpenRoot(t.dir)
-			if err != nil {
-				return ToolResult{}, err
-			}
-			defer root.Close()
-			if name == "run_command" {
-				return runLocal(ctx, c, t, root, b, skills)
-			}
-			var a struct {
-				Path    string
-				Content *string
-				Attach  bool
-			}
-			if json.Unmarshal(b, &a) != nil || !filepath.IsLocal(a.Path) {
-				return ToolResult{}, fmt.Errorf("需要任务目录相对路径")
-			}
-			if name == "write_file" {
-				if a.Content == nil {
-					return ToolResult{}, fmt.Errorf("缺少 content")
-				}
-				if err = root.MkdirAll(filepath.Dir(a.Path), 0700); err != nil {
-					return ToolResult{}, err
-				}
-				if err = root.WriteFile(a.Path, []byte(*a.Content), 0600); err != nil {
-					return ToolResult{}, err
-				}
-				result := ToolResult{Content: "已写入 " + a.Path}
-				if a.Attach {
-					err = attachFiles(&result, t.dir, root, []string{a.Path})
-				}
-				return result, err
-			}
-			f, err := root.Open(a.Path)
-			if err != nil {
-				return ToolResult{}, err
-			}
-			defer f.Close()
-			data, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
-			if len(data) > 1<<20 || !utf8.Valid(data) {
-				return ToolResult{}, fmt.Errorf("仅支持 1 MiB 内 UTF-8 文件")
-			}
-			return textResult(string(data), err)
-		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
 func (t *toolTask) workspace(c Config) error {
 	if t.dir != "" {
 		return nil
@@ -574,7 +451,7 @@ func validateSkillArgs(args []string) error {
 	return nil
 }
 
-func runLocal(ctx context.Context, c Config, t *toolTask, root *os.Root, b json.RawMessage, skills map[string]skill) (ToolResult, error) {
+func runLocalWithPolicy(ctx context.Context, c Config, t *toolTask, root *os.Root, b json.RawMessage, skills map[string]skill, allowSkill, allowShell bool) (ToolResult, error) {
 	var a struct {
 		Skill, Command string
 		Args, Attach   []string
@@ -587,7 +464,7 @@ func runLocal(ctx context.Context, c Config, t *toolTask, root *os.Root, b json.
 	var cancelShell context.CancelFunc
 	var shellTimeout time.Duration
 	if a.Command != "" {
-		if !c.Tools.AllowShell || a.Skill != "" {
+		if !allowShell || a.Skill != "" {
 			return ToolResult{}, fmt.Errorf("不允许该命令")
 		}
 		shellTimeout = shellCommandTimeout(c.Limits.TurnSeconds)
@@ -599,6 +476,9 @@ func runLocal(ctx context.Context, c Config, t *toolTask, root *os.Root, b json.
 			cmd = exec.CommandContext(cmdCtx, "sh", "-c", a.Command)
 		}
 	} else {
+		if !allowSkill {
+			return ToolResult{}, fmt.Errorf("当前 Agent 未启用技能脚本执行")
+		}
 		script := skills[a.Skill].script
 		if script == "" {
 			return ToolResult{}, fmt.Errorf("未知技能入口")

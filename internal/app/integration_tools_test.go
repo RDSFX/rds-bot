@@ -49,26 +49,30 @@ func TestConfiguredServices(t *testing.T) {
 	c.Default.Vision = DefaultImage{Provider: "test", Model: "vision"}
 	c.VisionPrompt = "优先精准识别图片中的人物、角色或地点"
 	c.NoVisionModels = []NoVisionModel{{Provider: "test", Model: "text"}}
-	r := NewRegistry()
-	if err := RegisterConfiguredTools(r, c); err != nil {
+	spec := c.DefaultDirectAgent()
+	r, err := BuildAgentRegistry(c, spec, nil, CapabilityDeps{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	a := Agent{Config: c, Model: fakeModel{fn: func(ctx context.Context, p Preset, msg []Message) (Message, error) {
+	model := fakeModel{fn: func(ctx context.Context, p Preset, msg []Message) (Message, error) {
 		if p.Model != "vision" || len(msg) != 2 || msg[0].Role != "system" || !strings.Contains(textContent(msg[0].Content), "优先精准识别") || len(msg[1].Content.([]Part)) != 2 {
 			t.Fatal("vision request")
 		}
 		return Message{Role: "assistant", Content: "红色"}, nil
-	}}}
+	}}
 	m, err := parseOneBot(oneBotEvent{MessageType: "private", MessageID: 1, UserID: 2, SelfID: 3, Message: json.RawMessage(`[{"type":"record","data":{"file":"voice"}}]`)})
 	if err != nil || m.Audio != "voice" {
 		t.Fatal(m, err)
 	}
 	m.Audio = "base64://" + base64.StdEncoding.EncodeToString([]byte("RIFF1234WAVE"))
 	m.Images = []string{"data:image/png;base64,YQ=="}
-	ctx, out, err := a.prepareTask(t.Context(), m, Preset{Provider: "test", Model: "text"})
-	if err != nil || len(out.Images) != 0 || !strings.Contains(out.Text, "红色") || !strings.Contains(out.Text, "你好") {
-		t.Fatal(out, err)
+	prep, err := PrepareInputMedia(t.Context(), MediaPrepOptions{
+		Config: c, Spec: spec, Preset: Preset{Provider: "test", Model: "text"}, Incoming: m, Strict: true, Model: model,
+	})
+	if err != nil || len(prep.Incoming.Images) != 0 || !strings.Contains(prep.Incoming.Text, "红色") || !strings.Contains(prep.Incoming.Text, "你好") {
+		t.Fatal(prep.Incoming, err)
 	}
+	ctx := context.WithValue(t.Context(), taskKey{}, &toolTask{images: prep.ResolvedImages, audio: prep.AudioTranscript, vision: prep.VisionFn})
 	for name, args := range map[string]string{"web_search": `{"query":"go"}`, "web_fetch": `{"url":"https://example.com"}`, "transcribe_audio": "{}", "understand_image": `{"question":"颜色"}`} {
 		result, e := invoke(ctx, r, name, args)
 		if e != nil || result.Content == "" {
@@ -76,17 +80,20 @@ func TestConfiguredServices(t *testing.T) {
 		}
 	}
 	m.Audio = ""
-	_, out, err = a.prepareTask(t.Context(), m, Preset{Model: "native"})
-	if err != nil || len(out.Images) != 1 {
+	prep2, err := PrepareInputMedia(t.Context(), MediaPrepOptions{
+		Config: c, Spec: spec, Preset: Preset{Model: "native"}, Incoming: m, Strict: true, Model: model,
+	})
+	if err != nil || len(prep2.Incoming.Images) != 1 {
 		t.Fatal(err)
 	}
 }
 func TestLocalTools(t *testing.T) {
 	c := testConfig()
 	c.DataDir = t.TempDir()
-	c.Tools.HostTools = true
-	r := NewRegistry()
-	if err := RegisterConfiguredTools(r, c); err != nil {
+	spec := c.DefaultDirectAgent()
+	spec.Capabilities.Shell = false
+	r, err := BuildAgentRegistry(c, spec, nil, CapabilityDeps{})
+	if err != nil {
 		t.Fatal(err)
 	}
 	task := &toolTask{}
@@ -118,7 +125,6 @@ func TestQQMarkdown(t *testing.T) {
 func TestToolRoundTripCleanup(t *testing.T) {
 	c := testConfig()
 	c.DataDir = t.TempDir()
-	c.Tools.HostTools = true
 	b, _, transport := setupBot(t, c, fakeModel{fn: func(ctx context.Context, p Preset, msgs []Message) (Message, error) {
 		last := msgs[len(msgs)-1]
 		if last.Role == "user" {
@@ -129,9 +135,6 @@ func TestToolRoundTripCleanup(t *testing.T) {
 		}
 		return Message{Role: "assistant", Content: "**完成**"}, nil
 	}})
-	if err := RegisterConfiguredTools(b.agent.Tools, c); err != nil {
-		t.Fatal(err)
-	}
 	receive(t, b, input("1", "创建文件"))
 	if got := awaitSent(t, transport); got.Text != "完成" {
 		t.Fatal(got)
@@ -224,12 +227,16 @@ func TestSkillAssetsStagingAndAttachFile(t *testing.T) {
 
 	c := testConfig()
 	c.DataDir = t.TempDir()
-	c.Tools.HostTools = true
-	c.Tools.AllowShell = false
 	c.Tools.SkillsDir = skillsRoot
 
-	r := NewRegistry()
-	if err := RegisterConfiguredTools(r, c); err != nil {
+	spec := c.DefaultDirectAgent()
+	spec.Capabilities.Shell = false
+	skills, err := loadSkills(skillsRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := BuildAgentRegistry(c, spec, skills, CapabilityDeps{})
+	if err != nil {
 		t.Fatal(err)
 	}
 	task := &toolTask{}

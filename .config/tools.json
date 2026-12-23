@@ -1,6 +1,4 @@
 {
   "web_provider": "o_deepseek",
-  "skills_dir": "../skills",
-  "host_tools": true,
-  "allow_shell": true
+  "skills_dir": "../skills"
 }

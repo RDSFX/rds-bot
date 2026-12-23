@@ -3,7 +3,6 @@ package app
 import (
 	"bytes"
 	"context"
-
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -99,13 +98,14 @@ func (h *HTTPModel) Complete(ctx context.Context, p Preset, messages []Message, 
 }
 
 type Agent struct {
-	Config   Config
-	Store    *Store
-	Tools    *Registry
-	Model    ModelClient
-	HTTP     *http.Client
-	Logs     *LogHub
-	configFn func() Config
+	Config     Config
+	Store      *Store
+	Tools      *Registry
+	Registries map[string]*Registry
+	Model      ModelClient
+	HTTP       *http.Client
+	Logs       *LogHub
+	configFn   func() Config
 }
 
 func (a *Agent) config() Config {
@@ -119,6 +119,18 @@ func (a *Agent) emitLog(ev LogEvent) {
 	if a != nil && a.Logs != nil {
 		a.Logs.Emit(ev)
 	}
+}
+
+func (a *Agent) registryFor(spec AgentSpec) *Registry {
+	if a != nil && spec.Name != "" && a.Registries != nil {
+		if r, ok := a.Registries[spec.Name]; ok && r != nil {
+			return r
+		}
+	}
+	if a != nil && a.Tools != nil {
+		return a.Tools
+	}
+	return NewRegistry()
 }
 
 const (
@@ -166,101 +178,172 @@ func readImageBytes(r io.Reader) ([]byte, string, error) {
 	return data, mime, nil
 }
 
-func (a *Agent) prepareImages(ctx context.Context, m Incoming) (Incoming, error) {
-	if len(m.Images) > 4 {
-		return m, fmt.Errorf("每条消息最多支持 4 张图片")
+func prepareImageDataURIs(ctx context.Context, client *http.Client, images []string) ([]string, error) {
+	if len(images) > 4 {
+		return nil, fmt.Errorf("每条消息最多支持 4 张图片")
 	}
-	for i, u := range m.Images {
+	out := append([]string(nil), images...)
+	for i, u := range out {
 		if strings.HasPrefix(u, "data:image/") {
 			limit := maxImageDataURIBytes
 			if strings.HasPrefix(u, "data:image/gif;") {
 				limit = maxGIFDataURIBytes
 			}
 			if len(u) > limit {
-				return m, fmt.Errorf("图片超过大小限制")
+				return nil, fmt.Errorf("图片超过大小限制")
 			}
 			continue
 		}
 		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-			return m, fmt.Errorf("图片地址需要 HTTP 或 HTTPS")
+			return nil, fmt.Errorf("图片地址需要 HTTP 或 HTTPS")
 		}
 		imageCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		req, err := http.NewRequestWithContext(imageCtx, http.MethodGet, u, nil)
 		if err != nil {
 			cancel()
-			return m, err
+			return nil, err
 		}
-		resp, err := a.HTTP.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			cancel()
-			return m, fmt.Errorf("下载图片: %w", err)
+			return nil, fmt.Errorf("下载图片: %w", err)
 		}
 		if resp.StatusCode != 200 {
 			resp.Body.Close()
 			cancel()
-			return m, fmt.Errorf("图片下载失败 HTTP %d", resp.StatusCode)
+			return nil, fmt.Errorf("图片下载失败 HTTP %d", resp.StatusCode)
 		}
 		b, mime, readErr := readImageBytes(resp.Body)
 		resp.Body.Close()
 		cancel()
 		if readErr != nil {
-			return m, readErr
+			return nil, readErr
 		}
-		m.Images[i] = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(b)
+		out[i] = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(b)
 	}
+	return out, nil
+}
+
+func (a *Agent) prepareImages(ctx context.Context, m Incoming) (Incoming, error) {
+	imgs, err := prepareImageDataURIs(ctx, a.HTTP, m.Images)
+	if err != nil {
+		return m, err
+	}
+	m.Images = imgs
 	return m, nil
 }
+
 func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64, p Preset) (string, []Attachment, bool, error) {
+	spec := a.config().DefaultDirectAgent()
+	route := RoutePrivate
+	if m.Kind == "group" {
+		route = RouteMention
+	}
+	return a.RunWithSpec(ctx, id, m, generation, route, p, spec, nil)
+}
+
+func (a *Agent) RunWithSpec(ctx context.Context, id int64, m Incoming, generation int64, route string, p Preset, spec AgentSpec, prepped *MediaPrepResult) (string, []Attachment, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return "", nil, false, err
 	}
-	rounds, err := a.Store.History(m.Key(), generation, 100)
-	if err != nil {
-		return "", nil, false, err
-	}
-	m.Images = append([]string(nil), m.Images...)
-	m, err = a.prepareImages(ctx, m)
-	if err != nil {
-		return "", nil, false, err
-	}
-	if t, _ := ctx.Value(taskKey{}).(*toolTask); t != nil {
-		t.id = id
-	} else {
-		ctx = context.WithValue(ctx, taskKey{}, &toolTask{id: id})
-	}
 	cfg := a.config()
-	hadImages := len(m.Images) > 0
-	ctx, m, err = a.prepareTask(ctx, m, p)
+	rounds, err := a.Store.History(m.Key(), generation, spec.EffectiveWindowMessages())
 	if err != nil {
 		return "", nil, false, err
 	}
+	var prep MediaPrepResult
+	if prepped != nil {
+		prep = *prepped
+		m = prep.Incoming
+	} else {
+		prep, err = PrepareInputMedia(ctx, MediaPrepOptions{
+			Config:    cfg,
+			Spec:      spec,
+			Preset:    p,
+			Incoming:  m,
+			Strict:    true,
+			Store:     a.Store,
+			Model:     a.Model,
+			HTTP:      a.HTTP,
+			EmitLog:   a.emitLog,
+			TaskID:    id,
+			LogSource: "task",
+		})
+		if err != nil {
+			return "", nil, false, err
+		}
+		m = prep.Incoming
+	}
+
+	task, _ := ctx.Value(taskKey{}).(*toolTask)
+	if task == nil {
+		task = &toolTask{}
+		ctx = context.WithValue(ctx, taskKey{}, task)
+	}
+	task.id = id
+	task.session = m.Key()
+	task.generation = generation
+	task.route = route
+	task.agentName = spec.Name
+	task.logSource = "task"
+	task.store = a.Store
+	task.images = prep.ResolvedImages
+	task.audio = prep.AudioTranscript
+	task.vision = prep.VisionFn
+
+	rawContent := strings.TrimSpace(m.Text)
+	if rawContent == "" {
+		rawContent = initialSocialContent(m)
+	}
+	if spec.Capabilities.Memes && spec.MemesPath != "" {
+		if matched := matchMemesInText(loadMemeEntries(spec.MemesPath), m.Text); len(matched) > 0 {
+			if raw, marshalErr := json.Marshal(matched); marshalErr == nil {
+				m.Text = appendSocialBlock(m.Text, "[命中梗库参考]\n"+string(raw))
+			}
+		}
+	}
+
 	current := []Message{userMessage(m)}
-	if err = a.Store.Append(id, current[0]); err != nil {
+	userBody, err := json.Marshal(current[0])
+	if err != nil {
 		return "", nil, false, err
 	}
-	if a.Store != nil && cfg.Interaction.Enabled && m.Kind == "group" && contains(cfg.Interaction.Groups, m.ChatID) {
-		_, _, _ = a.Store.InsertSocialMessage(m.Dedupe(), SocialMessage{
-			Session:    m.Key(),
-			Generation: generation,
-			MessageID:  m.ID,
-			Role:       "user",
-			Speaker:    socialSpeaker(m.Name),
-			UserID:     m.UserID,
-			Content:    strings.TrimSpace(m.Text),
-			ReplyID:    m.ReplyID,
-			Mention:    m.Mention,
-			HasImage:   len(m.Images) > 0 || (hadImages && !strings.Contains(m.Text, "[图片解读]")),
-		})
+	dedupe := ""
+	if m.ID != "" {
+		dedupe = m.Dedupe()
+	}
+	if _, _, err = a.Store.InsertMessage(StoredMessage{
+		Dedupe:     dedupe,
+		Session:    m.Key(),
+		Generation: generation,
+		TaskID:     id,
+		Route:      route,
+		Agent:      spec.Name,
+		MessageID:  m.ID,
+		Role:       "user",
+		Speaker:    socialSpeaker(m.Name),
+		UserID:     m.UserID,
+		Content:    rawContent,
+		ReplyID:    m.ReplyID,
+		Mention:    m.Mention,
+		HasImage:   prep.KeepHasImage,
+		Body:       string(userBody),
+	}); err != nil {
+		return "", nil, false, err
 	}
 	history := projectHistory(rounds)
-	ctx = context.WithValue(ctx, recallKey{}, recallScope{a.Store, id, a.Config.DataDir, a.Config.Limits.ToolBytes})
-	var definitions []ToolDefinition
-	definitions = a.Tools.Definitions()
+	ctx = context.WithValue(ctx, recallKey{}, recallScope{a.Store, id, cfg.DataDir, cfg.Limits.ToolBytes})
+	reg := a.registryFor(spec)
+	definitions := reg.Definitions()
+	maxSteps := spec.EffectiveMaxSteps(cfg.Limits.Steps)
+	reqSeconds := spec.EffectiveRequestSeconds(cfg.Limits.RequestSeconds)
+	ctxBudget := spec.EffectiveContextBytes(cfg.Limits.ContextBytes)
+
 	var attachments []Attachment
 	seenAttachments := map[string]bool{}
 	seenCalls := map[string]bool{}
-	for step := 0; step <= a.Config.Limits.Steps; step++ {
-		messages, e := buildContext(a.Config.SystemPrompt, history, current, definitions, a.Config.Limits.ContextBytes)
+	for step := 0; step <= maxSteps; step++ {
+		messages, e := buildContext(spec.Prompt, history, current, definitions, ctxBudget)
 		if e != nil {
 			return a.failed(id, e)
 		}
@@ -269,14 +352,25 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 			Session: m.Key(),
 			TaskID:  id,
 			Title:   fmt.Sprintf("Step %d 请求模型", step+1),
-			Meta:    map[string]any{"model": p.Provider + "/" + p.Model},
+			Meta:    map[string]any{"agent": spec.Name, "model": p.Provider + "/" + p.Model},
 		})
-		callCtx, cancel := context.WithTimeout(ctx, time.Duration(a.Config.Limits.RequestSeconds)*time.Second)
+		callCtx, cancel := context.WithTimeout(ctx, time.Duration(reqSeconds)*time.Second)
 		response, e := a.Model.Complete(callCtx, p, messages, definitions)
 		cancel()
 		if e != nil {
 			if errors.Is(e, errEmptyModelReply) && len(attachments) > 0 {
-				if saveErr := a.Store.Append(id, Message{Role: "assistant", Content: formatSocialCandidate("", attachments)}); saveErr != nil {
+				replyBody, _ := json.Marshal(Message{Role: "assistant", Content: formatSocialCandidate("", attachments)})
+				if _, _, saveErr := a.Store.InsertMessage(StoredMessage{
+					Session:    m.Key(),
+					Generation: generation,
+					TaskID:     id,
+					Route:      route,
+					Agent:      spec.Name,
+					Role:       "assistant",
+					Speaker:    "Bot",
+					UserID:     m.SelfID,
+					Body:       string(replyBody),
+				}); saveErr != nil {
 					return "", nil, false, saveErr
 				}
 				return "", attachments, true, nil
@@ -288,7 +382,7 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 				TaskID:  id,
 				Title:   fmt.Sprintf("Step %d 模型请求失败", step+1),
 				Detail:  e.Error(),
-				Meta:    map[string]any{"model": p.Provider + "/" + p.Model},
+				Meta:    map[string]any{"agent": spec.Name, "model": p.Provider + "/" + p.Model},
 			})
 			return a.failed(id, e)
 		}
@@ -303,10 +397,10 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 				TaskID:  id,
 				Title:   title,
 				Detail:  replyText,
-				Meta:    map[string]any{"model": p.Provider + "/" + p.Model, "tool_calls": len(response.ToolCalls)},
+				Meta:    map[string]any{"agent": spec.Name, "model": p.Provider + "/" + p.Model, "tool_calls": len(response.ToolCalls)},
 			})
 		}
-		if len(response.ToolCalls) > 0 && step == a.Config.Limits.Steps {
+		if len(response.ToolCalls) > 0 && step == maxSteps {
 			return a.failed(id, &UserError{Message: "工具循环达到步数上限，本轮已停止"})
 		}
 		for _, call := range response.ToolCalls {
@@ -315,7 +409,21 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 			}
 			seenCalls[call.ID] = true
 		}
-		if e = a.Store.Append(id, response); e != nil {
+		respBody, marshalErr := json.Marshal(response)
+		if marshalErr != nil {
+			return "", nil, false, marshalErr
+		}
+		if _, _, e = a.Store.InsertMessage(StoredMessage{
+			Session:    m.Key(),
+			Generation: generation,
+			TaskID:     id,
+			Route:      route,
+			Agent:      spec.Name,
+			Role:       response.Role,
+			Speaker:    "Bot",
+			UserID:     m.SelfID,
+			Body:       string(respBody),
+		}); e != nil {
 			return "", nil, false, e
 		}
 		current = append(current, response)
@@ -331,8 +439,18 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 				}
 				return a.failed(id, e)
 			}
-			if e = a.Store.CallStart(id, call); e != nil {
-				return "", nil, false, e
+			callRowID, startErr := a.Store.ToolCallStart(ToolCallRecord{
+				Session:    m.Key(),
+				Generation: generation,
+				Route:      route,
+				Agent:      spec.Name,
+				TaskID:     id,
+				CallID:     call.ID,
+				Name:       call.Function.Name,
+				Arguments:  call.Function.Arguments,
+			})
+			if startErr != nil {
+				return "", nil, false, startErr
 			}
 			a.emitLog(LogEvent{
 				Source:  "tool",
@@ -340,10 +458,10 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 				TaskID:  id,
 				Title:   "调用工具 " + call.Function.Name,
 				Detail:  call.Function.Arguments,
-				Meta:    map[string]any{"call_id": call.ID},
+				Meta:    map[string]any{"agent": spec.Name, "call_id": call.ID},
 			})
 			started := time.Now()
-			result, toolErr := a.Tools.Execute(ctx, call)
+			result, toolErr := reg.Execute(ctx, call)
 			elapsed := time.Since(started)
 			status := "completed"
 			if toolErr != nil {
@@ -359,21 +477,21 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 				status = "failed"
 			}
 			outputBytes := len(result.Content)
-			if len(result.Content) > a.Config.Limits.ToolBytes {
-				path := outputPath(a.Config.DataDir, id, call.ID)
+			if len(result.Content) > cfg.Limits.ToolBytes {
+				path := outputPath(cfg.DataDir, id, call.ID)
 				if e = os.MkdirAll(filepath.Dir(path), 0700); e != nil {
 					return "", nil, false, e
 				}
 				if e = os.WriteFile(path, []byte(result.Content), 0600); e != nil {
 					return "", nil, false, e
 				}
-				result.Content = clip(result.Content, a.Config.Limits.ToolBytes) + "\n完整 UTF-8 输出文件 " + path
+				result.Content = clip(result.Content, cfg.Limits.ToolBytes) + "\n完整 UTF-8 输出文件 " + path
 			}
 			if len(result.Attachments) > 8 {
 				result.Attachments = result.Attachments[:8]
 			}
 			toolMessage := Message{Role: "tool", Content: result.Content, ToolCallID: call.ID}
-			cost := toolCost{elapsed.Microseconds(), len(call.Function.Arguments), outputBytes, messageCost(toolMessage), outputBytes > a.Config.Limits.ToolBytes}
+			cost := toolCost{elapsed.Microseconds(), len(call.Function.Arguments), outputBytes, messageCost(toolMessage), outputBytes > cfg.Limits.ToolBytes}
 			level := "info"
 			if status != "completed" {
 				level = "error"
@@ -385,13 +503,24 @@ func (a *Agent) Run(ctx context.Context, id int64, m Incoming, generation int64,
 				TaskID:  id,
 				Title:   fmt.Sprintf("工具结果 %s (%s)", call.Function.Name, status),
 				Detail:  result.Content,
-				Meta:    map[string]any{"call_id": call.ID, "elapsed_ms": elapsed.Milliseconds(), "status": status},
+				Meta:    map[string]any{"agent": spec.Name, "call_id": call.ID, "elapsed_ms": elapsed.Milliseconds(), "status": status},
 			})
-			if e = a.Store.CallFinish(id, call, status, result, cost); e != nil {
+			if e = a.Store.ToolCallFinish(callRowID, status, result, cost); e != nil {
 				return "", nil, false, e
 			}
-
-			if e = a.Store.Append(id, toolMessage); e != nil {
+			toolBody, marshalErr := json.Marshal(toolMessage)
+			if marshalErr != nil {
+				return "", nil, false, marshalErr
+			}
+			if _, _, e = a.Store.InsertMessage(StoredMessage{
+				Session:    m.Key(),
+				Generation: generation,
+				TaskID:     id,
+				Route:      route,
+				Agent:      spec.Name,
+				Role:       "tool",
+				Body:       string(toolBody),
+			}); e != nil {
 				return "", nil, false, e
 			}
 			current = append(current, toolMessage)

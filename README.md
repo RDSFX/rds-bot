@@ -2,7 +2,7 @@
 
 [使用说明](docs/使用说明.md) · [配置说明](docs/配置说明.md) · [事件树](docs/事件树.md) · [数据库结构](docs/数据库结构.md)
 
-面向个人和小群的 Go 聊天 Bot，通过 NapCat 的 OneBot v11 正向 WebSocket 收发消息，对接 OpenAI 兼容协议模型接口，使用 PostgreSQL 保存会话、工具调用与发送记录。
+面向个人和小群的 Go 多 Agent 聊天 Bot，通过 NapCat 的 OneBot v11 正向 WebSocket 收发消息，对接 OpenAI 兼容协议模型接口，使用 PostgreSQL 保存会话、工具调用与发送记录。
 
 ---
 
@@ -11,9 +11,9 @@
 | 文档 | 内容 |
 | --- | --- |
 | [docs/使用说明.md](docs/使用说明.md) | Windows 部署、PostgreSQL 初始化、Bot 启停、备份与常用只读查询 |
-| [docs/配置说明.md](docs/配置说明.md) | `.config/` 下所有配置文件的逐字段说明与当前默认值 |
-| [docs/事件树.md](docs/事件树.md) | 消息入站、会话调度、工具循环、发送回执与社交 Agent 全链路 |
-| [docs/数据库结构.md](docs/数据库结构.md) | PostgreSQL 十张业务表与字段含义 |
+| [docs/配置说明.md](docs/配置说明.md) | `.config/` 与 `.config/.agent/` 下所有配置文件的逐字段说明与当前默认值 |
+| [docs/事件树.md](docs/事件树.md) | 消息入站、多 Agent 路由、会话调度、共享能力执行与发送回执全链路 |
+| [docs/数据库结构.md](docs/数据库结构.md) | PostgreSQL 八张统一业务表与字段含义 |
 
 ---
 
@@ -24,12 +24,18 @@
 - [app.json](.config/app.json)：PostgreSQL 连接、本地数据目录与实时日志面板地址。
 - [onebot.json](.config/onebot.json)：NapCat 正向 WebSocket 地址与 `access_token`。
 - [access.json](.config/access.json)：私聊、群、用户白名单与管理员列表。
-- [tools.json](.config/tools.json)：联网搜索、网页读取、语音转写、技能目录与主机工具开关。
-- [limits.json](.config/limits.json)：并发、队列、超时、分块发送与本地上下文字节上限。
-- [.interaction/](.config/.interaction/)：`config.json`、`prompt.md` 与 `memes.json`（群聊社交 Agent 配置、人格与梗库）。
+- [tools.json](.config/tools.json)：公共工具基础设施（`web_provider` 联网/ASR 渠道与 `skills_dir` 技能目录）；具体工具与主机能力由各 Agent 的 `capabilities.json` 独立开关。
+- [limits.json](.config/limits.json)：全局并发、队列、总超时、独立识图超时、输入/工具字节上限及 Agent 参数缺省值。
+- [.agent/](.config/.agent/)：**多 Agent 路由与配置中心**：
+  - [routing.json](.config/.agent/routing.json)：配置私聊（`private`）、群聊 `@Bot`/引用 Bot（`mention`）和群聊非 `@` 旁听（`ambient`）默认走的 Agent，并支持按群号（`groups`）单独覆盖。
+  - 每个子文件夹（如 [task/](.config/.agent/task/)、[social/](.config/.agent/social/)）是一个独立设计的 Agent，包含：
+    - `config.json`：基本参数配置（专属模型或留空跟随 `/provider`、超时、步数、上下文预算、字数上限、限流与影子模式等）。
+    - `capabilities.json`：公共能力开关配置（执行模式、引用/语音/识图、联网/萌娘/短码/时间/回溯、技能/文件/附件/Shell、梗库等）。
+    - `prompt.md`：该 Agent 的专属系统提示词（决定人格与回复风格）。
+    - 可选本地资源（如 `memes.json`、`02_nightly_review_prompt.md`）。
 - [.provider/](.config/.provider/)：`default.json`、`no_vision_models.json`、`.chat/`（聊天渠道）、`.image/`（生图渠道配置存储区域）与 `.cache/`（模型缓存）。
 - [.skills/](.config/.skills/)：skill 依赖配置文件的存储区域；标准流程 skill 存放在 [skills/](skills/) 下。
-- [system_prompt.md](.config/system_prompt.md) / [vision_prompt.md](.config/vision_prompt.md)：主对话与独立识图系统提示词。
+- [vision_prompt.md](.config/vision_prompt.md)：公共独立识图系统提示词。
 - [listed_models_manual.yaml](.config/listed_models_manual.yaml) / [listed_models.yaml](.config/listed_models.yaml)：`/provider` 展示清单（优先读取前者，不存在时展示后者，不直接读取 `.provider/.cache/`）。
 
 > 聊天与生图渠道均使用文件名（不含 `.json`）作为渠道名，配置中不写 `name`。默认模型取自 `default.json` 中 `chat` 指定渠道缓存的首个模型（按模型名排序）。
@@ -45,24 +51,27 @@ go run ./cmd/bot -config .config -check
 go run ./cmd/bot -config .config
 ```
 
-- `-config` 指定配置目录（默认 `.config`）；`-check` 仅校验本地配置后退出。
+- `-config` 指定配置目录（默认 `.config`）；`-check` 仅校验本地配置、多 Agent 路由与全部 Agent 的能力注册后退出。
 - 模型渠道基于 **OpenAI 兼容协议**：目录通过 `GET <base_url>/models` 获取，对话请求发送至 `POST <base_url>/chat/completions`（仅发送 `model`、`messages` 与存在工具时的 `tools`，不发送输出 token 上限参数）。
-- 启动后提供轻量实时日志面板（默认 `127.0.0.1:18080`，可在 `app.json` 修改或设为 `"off"` 关闭）。
+- 启动后提供轻量实时日志面板（默认 `127.0.0.1:18080`，可在 `app.json` 修改或设为 `"off"` 关闭），日志自动标注当前执行的 `agent`。
 
 ---
 
-## 群聊社交 Agent
+## 多 Agent 架构与公共能力
 
-旁听指定群聊的普通消息并在合适时机主动接话；明确的 `@Bot` 或引用 Bot 消息仍由任务型 Agent 处理，私聊不旁听。字段与当前默认值见[配置说明](docs/配置说明.md#6-interactionconfigjson)，完整判断流程见[事件树](docs/事件树.md#e10)。
+项目将所有输入预处理与工具能力抽离为公共能力层（见 [capabilities.go](internal/app/capabilities.go) 与 [agent_config.go](internal/app/agent_config.go)），任何在 `.config/.agent/` 下新增的 Agent 文件夹都只需编写 `prompt.md`、选择 `capabilities.json` 能力开关与 `config.json` 参数即可复用全部能力：
 
-- **与任务型 Agent 同步的五项能力**：
-  - **调度与去重**：普通群聊与已知群友引用消息逐条写入 PostgreSQL `social_messages` 去重，并接入同群串行会话队列即时评估（取消防抖聚合与 `superseded` 丢弃）。
-  - **引用消息还原**：通过 OneBot `get_msg` 还原原发言者、文字（最多 4000 字节）、引用语音转写与引用图片（未知引用在核实归属时复用已查到的 `quote`，不重复请求），按 `[引用内容] / [当前发言]` 拼装。
-  - **语音自动转写**：配置 `web_provider` 时自动通过 `get_record` + `/tools/asr` 转写当前语音与引用语音，失败或未配置时静默降级为 `[语音]` / `[引用语音]`。
-  - **图片统一处理**：合并引用与当前图片（最多 4 张，常规 5 MiB / GIF 原样直传 20 MiB）；无视觉模型复用 `vision_prompt.md`、`vision_cache` 与 `vision_seconds` 写入 `[图片解读]`，视觉模型当前轮直传原图、历史轮替换为 `[历史图片]`。
-  - **持久化上下文**：上下文改由 PostgreSQL `social_messages` 按同会话同代（`generation`）读取（默认最近 100 条、`context_bytes` 128 KiB），同步收录普通群聊、社交发言与任务型 Agent 对话，重启保留，`/new` 同步重置代数。
-- **试运行**：在 `.config/.interaction/config.json` 中设置 `"enabled": true`、`groups`（需同时在 `access.json` 名单内）与 `"shadow_mode": true`，通过 `-check` 后启动；确认决策效果后再将 `shadow_mode` 改为 `false`。
-- **梗库与工具**：推理时保持 `system` 静态不变，仅在 `user` 中按需附带裁剪后剩余上下文命中的 `memes.json` 条目（预算紧张时自动释放旧历史梗并记录 `oversize` 字节明细）；内置 `submit_decision` 与 `moegirl_search`（配置 `web_provider` 时额外挂载 `web_search`，存在 `memes.json` 时挂载 `save_meme`）；配置 `skills_dir` 时额外挂载 `read_skill`（返回附带 `submit_decision` 提交提醒，模型若误输出纯文本会自动触发一次纠偏重试），启用 `host_tools` 时再挂载 `attach_file`、`list_dir` 与**仅限已登记/自动发现技能脚本**的 `run_command`（始终禁用任意 Shell `command`），支持主动发送梗图/文件附件（含纯图回复）。在存在 `02_nightly_review_prompt.md` 与 `memes.json` 时于进程启动阶段开启单个每日 03:00 离线复盘后台协程更新梗库。
+- **两种执行模式（`decision_mode`）**：
+  - `false`（直接回复模式，如预置 `task`）：每次触发直接执行多步工具循环并分块发送（清理 Markdown），持久化至 `tasks` / `messages` / `deliveries`。
+  - `true`（决策模式，如预置 `social`）：从统一 `messages` 表加载同会话同代历史时间线，通过 `submit_decision` 提交 `silent` / `wait` / `say`，支持单行字数限制、重复过滤、60 秒持久化限流与 `shadow_mode` 影子试运行，统一记录至 `decisions`（附 `agent` 与 `route` 字段）。
+- **公共预处理能力**：引用消息还原（`quote`、`get_msg` 含卡片解析）、语音自动转写（`audio`、`get_record` + `/tools/asr`）、图片统一处理（`vision`、最多 4 张、常规 5 MiB / GIF 原样直传 20 MiB、复用 `vision_prompt.md` + `vision_cache` + `vision_seconds`）在所有 Agent 间统一复用。
+- **公共工具能力**：`web_search`、`web_fetch`、`moegirl_search`、`current_time`、`short_url`、`recall_tool_result`、`transcribe_audio`、`understand_image`、`read_skill`、`list_dir`/`read_file`/`write_file`（`file_tools`）、`attach_file`、`run_command`（`run_skill` 与 `shell` 独立授权）、以及 `memes`（按需命中注入 `memes.json`、`save_meme` 工具与可选每日 03:00 离线复盘）均可按需为任意 Agent 单独开启或关闭。
+- **灵活路由（`.config/.agent/routing.json`）**：
+  - `private`：私聊走的 Agent（默认 `"task"`）。
+  - `mention`：群聊 `@Bot` 或引用 Bot 消息走的 Agent（默认 `"task"`）。
+  - `ambient`：群聊非 `@` 普通消息走的 Agent（默认 `""` 关闭；设为 `"social"` 可全局开启旁听，或设为直答 Agent 实现免 `@` 直答）。
+  - `groups`：按群号覆盖 `mention` 与 `ambient`（省略字段继承全局默认，显式设为 `""` 表示该群关闭对应路由）。
+- **社交旁听试运行**：在 `.config/.agent/social/config.json` 中设 `"shadow_mode": true`，并在 `.config/.agent/routing.json` 的 `ambient` 或 `groups.<群号>.ambient` 指定 `"social"`（群号需同时在 `access.json` 名单内），通过 `-check` 启动；确认决策效果后再将 `shadow_mode` 改为 `false`。
 
 ---
 
@@ -72,46 +81,48 @@ go run ./cmd/bot -config .config
 | --- | --- |
 | `/help` | 查看全部可用指令说明 |
 | `/provider` | 优先按 `listed_models_manual.yaml` 展示模型列表，不存在时展示 `listed_models.yaml`，编号 `1, 2, 3...` |
-| `/provider refresh` | 管理员逐个刷新聊天渠道缓存（单渠道超时 20 秒）并同步更新 `listed_models.yaml` |
-| `/provider <ID>` | 管理员切换当前会话模型（支持列表编号或稳定哈希 ID） |
+| `/provider refresh` | 管理员逐个刷新聊天渠道缓存（单渠道超时 20 秒），同步更新 `listed_models.yaml` 并刷新各 Agent 绑定渠道的密钥/地址 |
+| `/provider <ID>` | 管理员切换当前会话模型（支持列表编号或稳定哈希 ID；对未固定 `provider`/`model` 的 Agent 生效） |
 | `/stop` | 管理员停止当前会话执行并清空等待队列 |
 | `/new` | 管理员开始新会话（保留当前模型，同步重置本群社交上下文代数） |
-| `/meme list` / `/meme del <关键词>` | 管理员查看或删除 `.config/.interaction/memes.json` 梗库条目 |
+| `/meme list` / `/meme del <关键词>` | 管理员查看或删除当前聊天对应 Agent 的 `memes.json` 梗库条目 |
 
 > 群聊中使用上述指令无需 `@Bot` 或引用 Bot；私聊用户可执行所有指令。
 
 ---
 
-## 工具与技能
+## 公共工具与技能
 
-工具由 [tools.go](internal/app/tools.go)、[services.go](internal/app/services.go) 和 [local_tools.go](internal/app/local_tools.go) 提供。
+公共能力由 [capabilities.go](internal/app/capabilities.go)、[tools.go](internal/app/tools.go)、[services.go](internal/app/services.go)、[local_tools.go](internal/app/local_tools.go) 与 [interaction_moegirl.go](internal/app/interaction_moegirl.go) 提供，按各 Agent 的 `capabilities.json` 按需挂载。
 
-| 工具 | 使用方式 |
-| --- | --- |
-| `recall_tool_result` | 按 `task_id`、`call_id` 与字节偏移 `offset` 读取历史工具输出（含归档文件） |
-| `current_time` | 输入 IANA 时区 `timezone`，返回当地日期时间 |
-| `short_url` | `encode` / `decode` 单个或批量 URL 短码（持久化于 `short_urls` 表） |
-| `web_search` | 传入 `query` 调用 `POST /tools/search`，自动附带 `[可用短码]` |
-| `web_fetch` | 传入 `url` 调用 `POST /tools/fetch` 读取网页正文 |
-| `transcribe_audio` | 转写任务目录内音频，或省略参数读取本轮已转写的 QQ 语音 |
-| `understand_image` | 传入 `question`，调用 `default.json` 的 `vision` 渠道与 `vision_prompt.md` 解读本轮图片 |
-| `read_skill` | 按 `name` 读取 `skills/` 下对应技能的 `SKILL.md` 说明，附带脚本入口提示并自动将技能 `assets/` 资源复制到当前任务目录 |
-| `list_dir` / `read_file` / `write_file` | 在本轮临时任务目录内读写文件（`write_file` 可设 `attach: true` 作为附件发送） |
-| `attach_file` | 将当前任务目录内已存在的图片或文件（如技能 `assets/` 资源）作为附件发送（自动去重、最多 8 个，支持纯附件回复） |
-| `run_command` | 执行已登记或自动发现的 Python 技能脚本（优先匹配单 `.py` 或 `pipeline.py` / `main.py` / `run.py` / `<技能名>.py`；任务型 Agent 在 `allow_shell: true` 时也可通过 `command` 执行受独立 ≤45 秒超时保护的 PowerShell / sh 命令） |
+| 工具 | 对应能力开关 | 使用方式 |
+| --- | --- | --- |
+| `recall_tool_result` | `recall_tool_result` | 按 `task_id`、`call_id` 与字节偏移 `offset` 读取历史工具输出（含归档文件，直接回复模式生效） |
+| `current_time` | `current_time` | 输入 IANA 时区 `timezone`，返回当地日期时间 |
+| `short_url` | `short_url` | `encode` / `decode` 单个或批量 URL 短码（持久化于 `short_urls` 表） |
+| `web_search` | `web_search` | 传入 `query` 调用 `POST /tools/search`（同时开启 `short_url` 时自动附带 `[可用短码]`） |
+| `web_fetch` | `web_fetch` | 传入 `url` 调用 `POST /tools/fetch` 读取网页正文 |
+| `moegirl_search` | `moegirl_search` | 查询萌娘百科 ACGN/词条/热梗摘要（只读） |
+| `save_meme` | `memes` | 将词条或新梗录入当前 Agent 目录下的 `memes.json` |
+| `transcribe_audio` | `audio` | 转写任务目录内音频，或省略参数读取本轮已转写的 QQ 语音 |
+| `understand_image` | `vision` | 传入 `question`，调用 `default.json` 的 `vision` 渠道与 `vision_prompt.md` 解读本轮图片（直接回复模式生效） |
+| `read_skill` | `read_skill` | 按 `name` 读取 `skills/` 下对应技能的 `SKILL.md` 说明，附带脚本入口提示并在启用工作区能力时自动将 `assets/` 资源复制到当前任务目录 |
+| `list_dir` / `read_file` / `write_file` | `file_tools` | 在本轮临时任务目录内读写文件（`write_file` 可设 `attach: true` 作为附件发送） |
+| `attach_file` | `attach_file` | 将当前任务目录内已存在的图片或文件（如技能 `assets/` 资源）作为附件发送（自动去重、最多 8 个，支持纯附件回复） |
+| `run_command` | `run_skill` / `shell` | `run_skill: true` 允许执行已登记或自动发现的 Python 技能脚本；`shell: true` 额外开放 `command` 执行受独立 ≤45 秒超时保护的 PowerShell / sh 命令 |
+| `submit_decision` | `decision_mode` | 决策模式内置工具，提交 `silent` / `wait` / `say` 决策 |
 
-- **`web_provider`**：引用 `.provider/.chat/` 下的官方 DeepSeek 渠道（如 `o_deepseek`），供 `web_search`、`web_fetch` 与 `transcribe_audio` 共用地址与密钥轮询（单次超时 30 秒，留空关闭）。
-- **语音与图片**：OneBot 语音经 `get_record` 转 WAV（支持 WAV/Ogg，上限 8 MiB）后调用 `POST /tools/asr` 转写；图片最多 4 张（常规图片单张上限 5 MiB，GIF 原样直传不转码、上限放宽至 20 MiB），按 `no_vision_models.json` 与 `vision` 配置决定直传或先解读，独立识图超时由 `limits.json` 的 `vision_seconds`（默认 90 秒）统一控制，且触发识图/直传与结果均写入实时日志面板（详见[事件树](docs/事件树.md#e06)）。
+- **`web_provider`**：在 `tools.json` 引用 `.provider/.chat/` 下的官方 DeepSeek 渠道（如 `o_deepseek`），供 `web_search`、`web_fetch` 与语音转写共用地址与密钥轮询（单次超时 30 秒，留空则全局关闭这三项）。
 - **技能与环境**：[skills/](skills/) 存放标准流程 skill，[.config/.skills/](.config/.skills/) 存放 skill 依赖配置（通过 `RDS_SKILLS_CONFIG` 传入脚本）；运行优先使用 `skills/.venv`，未创建时回退至系统 `python`。
-- **回复格式**：普通模型回复在发送前自动清理 Markdown，并按 `limits.json` 的 `reply_chunk_chars`（默认 500 字符，段间间隔 300ms）分段发送，数据库保存原文。
+- **回复格式**：直接回复模式在发送前自动清理 Markdown，并按 Agent 的 `reply_chunk_chars`（缺省回退至 `limits.json` 的 `500` 字符，段间间隔 300ms）分段发送，数据库保存原文。
 
 ---
 
 ## 核心能力与数据
 
-- **会话与上下文**：同群共享会话并保留发言者身份，私聊独立；按本地 `context_bytes` 从最近完整轮次向前裁剪，历史图片替换为 `[历史图片]`，详细裁剪与引用拼接规则见[事件树](docs/事件树.md#e07)。
-- **卡片与小程序解析**：入站消息与 `get_msg` 引用消息均支持解析 QQ 小程序 / Ark JSON 卡片（`json`）、链接分享（`share`）、音乐分享（`music`）、XML 卡片（`xml`）及商城表情（`mface`），提取来源、标题、简介、作者与跳转链接供任务型与社交 Agent 读取。
-- **数据库**：PostgreSQL 保存 10 张业务表，表结构见[数据库结构](docs/数据库结构.md)，常用查询见[使用说明](docs/使用说明.md#4-常用只读查询)。
+- **会话与上下文**：同群共享会话并保留发言者身份，私聊独立；所有入站消息、模型回复与历史记录统一收纳于 `messages` 表（以 `route` 标识 `private` / `mention` / `ambient` 并记录目标 `agent`），直接回复模式按 `context_bytes` 从最近完整轮次向前裁剪，决策模式按同会话同代读取时间线，历史图片均替换为 `[历史图片]`。
+- **卡片与小程序解析**：入站消息与 `get_msg` 引用消息均支持解析 QQ 小程序 / Ark JSON 卡片（`json`）、链接分享（`share`）、音乐分享（`music`）、XML 卡片（`xml`）及商城表情（`mface`），提取来源、标题、简介、作者与跳转链接供所有 Agent 读取。
+- **数据库**：PostgreSQL 精简重整为 **8 张统一业务表**（统一 `messages`、`decisions` 与 `tool_calls`，均记录 `agent` 与 `route` 归属），表结构见[数据库结构](docs/数据库结构.md)，旧库无损升级脚本见 [deploy/migrate_v2_multi_agent.sql](deploy/migrate_v2_multi_agent.sql)，常用查询见[使用说明](docs/使用说明.md#4-常用只读查询)。
 
 ---
 

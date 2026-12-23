@@ -88,7 +88,7 @@ func TestCompactHistoryRecallAndCost(t *testing.T) {
 	}
 	var elapsed, arguments, output, budget int
 	var archived bool
-	if err := s.db.QueryRow("SELECT elapsed_us,argument_bytes,output_bytes,result_context_bytes,archived FROM tool_costs WHERE task=$1", id).Scan(&elapsed, &arguments, &output, &budget, &archived); err != nil || elapsed < 0 || arguments != 2 || output != len(body) || budget < 5000 || budget >= output || !archived {
+	if err := s.db.QueryRow("SELECT elapsed_us,argument_bytes,output_bytes,result_context_bytes,archived FROM tool_calls WHERE task_id=$1", id).Scan(&elapsed, &arguments, &output, &budget, &archived); err != nil || elapsed < 0 || arguments != 2 || output != len(body) || budget < 5000 || budget >= output || !archived {
 		t.Fatal("wrong cost", err)
 	}
 	recall := func(current int64, offset int) (ToolResult, error) {

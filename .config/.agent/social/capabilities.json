@@ -1,0 +1,19 @@
+{
+  "decision_mode": true,
+  "quote": true,
+  "audio": true,
+  "vision": true,
+  "web_search": true,
+  "web_fetch": false,
+  "moegirl_search": true,
+  "current_time": false,
+  "short_url": false,
+  "recall_tool_result": false,
+  "read_skill": true,
+  "file_tools": false,
+  "attach_file": true,
+  "run_skill": true,
+  "shell": false,
+  "memes": true,
+  "meme_lookup_gate": true
+}

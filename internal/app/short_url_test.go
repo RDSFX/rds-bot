@@ -59,12 +59,14 @@ func TestMemeDeleteAndCommand(t *testing.T) {
 	if err := os.WriteFile(memesPath, []byte(`[{"keyword":"老梗","meaning":"测试含义","reply_style":"测试接话"},{"keyword":"新梗","meaning":"新含义","reply_style":"新接话"}]`), 0644); err != nil {
 		t.Fatal(err)
 	}
-	b := &Bot{cfg: Config{Interaction: InteractionConfig{memesPath: memesPath}}}
-	out, err := b.memeCommand("list")
+	b := &Bot{cfg: Config{Agents: map[string]AgentSpec{
+		"social": {Name: "social", Capabilities: AgentCapabilities{Memes: true}, MemesPath: memesPath},
+	}}}
+	out, err := b.memeCommand("group", "g1", "list")
 	if err != nil || !strings.Contains(out, "老梗") || !strings.Contains(out, "新梗") {
 		t.Fatalf("unexpected list output: %q err=%v", out, err)
 	}
-	out, err = b.memeCommand("del 老梗")
+	out, err = b.memeCommand("group", "g1", "del 老梗")
 	if err != nil || !strings.Contains(out, "已删除梗: 老梗") {
 		t.Fatalf("unexpected del output: %q err=%v", out, err)
 	}

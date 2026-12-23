@@ -1,0 +1,13 @@
+{
+  "description": "通用任务助手，处理私聊与群聊 @Bot 的问答、检索、识图与技能执行",
+  "provider": "",
+  "model": "",
+  "request_seconds": 60,
+  "max_steps": 8,
+  "context_bytes": 131072,
+  "window_messages": 100,
+  "reply_chunk_chars": 500,
+  "max_reply_chars": 0,
+  "max_replies_per_minute": 0,
+  "shadow_mode": false
+}

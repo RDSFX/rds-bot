@@ -45,7 +45,18 @@ func TestSocialUnmatchedMemeNoContradictorySubmitNudge(t *testing.T) {
 	if err := os.WriteFile(memesPath, []byte(`[]`), 0644); err != nil {
 		t.Fatal(err)
 	}
-	cfg := InteractionConfig{MaxChars: 80, Budget: 16384, Timeout: 5, MaxToolSteps: 4, prompt: "测试人格", memesPath: memesPath}
+	spec := AgentSpec{
+		Name:   "social",
+		Prompt: "测试人格",
+		Config: AgentBasicConfig{MaxReplyChars: 80, ContextBytes: 16384, RequestSeconds: 5, MaxSteps: 4},
+		Capabilities: AgentCapabilities{
+			DecisionMode:   true,
+			MoegirlSearch:  true,
+			Memes:          true,
+			MemeLookupGate: true,
+		},
+		MemesPath: memesPath,
+	}
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "陌生新梗"}}}
 
 	var prompts []string
@@ -55,10 +66,11 @@ func TestSocialUnmatchedMemeNoContradictorySubmitNudge(t *testing.T) {
 		prompts = append(prompts, textContent(msgs[len(msgs)-1].Content))
 		return Message{Role: "assistant", Content: "我直接纯文本回复"}, nil
 	}}
-	hooks := socialHooks{
-		moegirl: func(context.Context, string) (string, error) { return "未收录", nil },
-	}
-	_, status := cfg.decideWithHooks(t.Context(), model, Preset{Model: "social"}, batch, hooks)
+	reg := NewRegistry()
+	_ = addTool(reg, socialMoegirlToolName, "moegirl", `{"type":"object","properties":{"query":{"type":"string"}}}`, func(context.Context, *toolTask, json.RawMessage) (ToolResult, error) {
+		return ToolResult{Content: "未收录"}, nil
+	})
+	_, status := spec.Decide(t.Context(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
 	if status != "invalid" || calls != 2 {
 		t.Fatalf("expected single lookup nudge then invalid (2 calls), got status=%s calls=%d prompts=%q", status, calls, prompts)
 	}
@@ -184,17 +196,21 @@ func TestNightlyReviewRetainsLogsOnFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{
-		Interaction: InteractionConfig{
-			Enabled:          true,
-			reviewPromptPath: reviewPath,
-			memesPath:        memesPath,
-			preset:           Preset{Provider: "p", Model: "m"},
+		Agents: map[string]AgentSpec{
+			"social": {
+				Name:             "social",
+				Capabilities:     AgentCapabilities{DecisionMode: true, Memes: true},
+				ReviewPromptPath: reviewPath,
+				MemesPath:        memesPath,
+				Preset:           Preset{Provider: "p", Model: "m"},
+			},
 		},
 	}
+	key := dailyLogKey{agent: "social", session: "s1"}
 	// Nil agent must not panic.
-	nilBot := &Bot{cfg: cfg, logger: slog.Default(), dailySocialLogs: map[string][]string{"s1": {"line1"}}}
+	nilBot := &Bot{cfg: cfg, logger: slog.Default(), dailySocialLogs: map[dailyLogKey][]string{key: {"line1"}}}
 	nilBot.runNightlyReviewOnce(t.Context())
-	if len(nilBot.dailySocialLogs["s1"]) != 1 {
+	if len(nilBot.dailySocialLogs[key]) != 1 {
 		t.Fatalf("expected logs retained when agent is nil")
 	}
 
@@ -203,10 +219,10 @@ func TestNightlyReviewRetainsLogsOnFailure(t *testing.T) {
 		cfg:             cfg,
 		logger:          slog.Default(),
 		agent:           &Agent{Model: fakeModel{fn: func(context.Context, Preset, []Message) (Message, error) { return Message{}, errors.New("boom") }}},
-		dailySocialLogs: map[string][]string{"s1": {"line1", "line2"}},
+		dailySocialLogs: map[dailyLogKey][]string{key: {"line1", "line2"}},
 	}
 	b.runNightlyReviewOnce(t.Context())
-	if got := b.dailySocialLogs["s1"]; len(got) != 2 || got[0] != "line1" || got[1] != "line2" {
+	if got := b.dailySocialLogs[key]; len(got) != 2 || got[0] != "line1" || got[1] != "line2" {
 		t.Fatalf("expected logs restored after failure, got %+v", got)
 	}
 }

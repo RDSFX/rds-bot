@@ -19,6 +19,11 @@ const (
 	nightlyReviewToolName = "submit_meme_updates"
 )
 
+type dailyLogKey struct {
+	agent   string
+	session string
+}
+
 func nightlyReviewTool() ToolDefinition {
 	return ToolDefinition{
 		Type: "function",
@@ -134,6 +139,21 @@ func loadMemeEntries(path string) []memeEntry {
 		return nil
 	}
 	return entries
+}
+
+func matchMemesInText(entries []memeEntry, text string) []memeEntry {
+	if len(entries) == 0 || strings.TrimSpace(text) == "" {
+		return nil
+	}
+	lower := strings.ToLower(text)
+	var matched []memeEntry
+	for _, e := range entries {
+		kw := strings.ToLower(strings.TrimSpace(e.Keyword))
+		if kw != "" && strings.Contains(lower, kw) {
+			matched = append(matched, e)
+		}
+	}
+	return matched
 }
 
 func matchMemesInLines(entries []memeEntry, lines []socialLine) ([]memeEntry, bool) {
@@ -287,11 +307,13 @@ func mergeMemes(path string, ops []memeOp, maxCount int) (added, updated, delete
 	return added, updated, deleted, nil
 }
 
-func (b *Bot) memeCommand(arg string) (string, error) {
-	path := b.cfg.Interaction.memesPath
-	if path == "" {
+func (b *Bot) memeCommand(chatKind, chatID, arg string) (string, error) {
+	cfg := b.configSnapshot()
+	spec, ok := cfg.ResolveMemeAgent(chatKind, chatID)
+	if !ok || spec.MemesPath == "" {
 		return "当前未配置社交梗库文件（memes.json）", nil
 	}
+	path := spec.MemesPath
 	fields := strings.Fields(strings.TrimSpace(arg))
 	sub := "list"
 	if len(fields) > 0 {
@@ -305,10 +327,10 @@ func (b *Bot) memeCommand(arg string) (string, error) {
 			return "", err
 		}
 		if len(entries) == 0 {
-			return "当前梗库为空", nil
+			return fmt.Sprintf("当前梗库（%s）为空", spec.Name), nil
 		}
 		lines := make([]string, 0, len(entries)+2)
-		lines = append(lines, fmt.Sprintf("当前梗库共 %d 条：", len(entries)))
+		lines = append(lines, fmt.Sprintf("当前梗库（%s）共 %d 条：", spec.Name, len(entries)))
 		for i, e := range entries {
 			lines = append(lines, fmt.Sprintf("%d. %s — %s", i+1, e.Keyword, clip(e.Meaning, 80)))
 		}
@@ -332,9 +354,17 @@ func (b *Bot) memeCommand(arg string) (string, error) {
 	}
 }
 
-func (b *Bot) recordDailySocialLocked(m Incoming) {
-	v := b.cfg.Interaction
-	if !v.Enabled || v.reviewPromptPath == "" || v.memesPath == "" || !contains(v.Groups, m.ChatID) {
+func (b *Bot) hasNightlyReviewAgent() bool {
+	for _, spec := range b.cfg.Agents {
+		if spec.Capabilities.Memes && spec.MemesPath != "" && spec.ReviewPromptPath != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Bot) recordDailySocialLocked(spec AgentSpec, m Incoming) {
+	if !spec.Capabilities.Memes || spec.ReviewPromptPath == "" || spec.MemesPath == "" {
 		return
 	}
 	text := strings.TrimSpace(m.Text)
@@ -342,18 +372,19 @@ func (b *Bot) recordDailySocialLocked(m Incoming) {
 		return
 	}
 	if b.dailySocialLogs == nil {
-		b.dailySocialLogs = make(map[string][]string)
+		b.dailySocialLogs = make(map[dailyLogKey][]string)
 	}
 	speaker := strings.TrimSpace(m.Name)
 	if speaker == "" {
 		speaker = m.UserID
 	}
 	line := fmt.Sprintf("[%s] %s: %s", time.Now().Format("15:04"), speaker, clip(text, 300))
-	logs := append(b.dailySocialLogs[m.Key()], line)
+	key := dailyLogKey{agent: spec.Name, session: m.Key()}
+	logs := append(b.dailySocialLogs[key], line)
 	if len(logs) > maxDailySocialLogs {
 		logs = logs[len(logs)-maxDailySocialLogs:]
 	}
-	b.dailySocialLogs[m.Key()] = logs
+	b.dailySocialLogs[key] = logs
 }
 
 func (b *Bot) runNightlyReviewLoop() {
@@ -379,60 +410,60 @@ func (b *Bot) runNightlyReviewOnce(ctx context.Context) {
 	if b.agent == nil || b.agent.Model == nil {
 		return
 	}
-	v := b.cfg.Interaction
-	if !v.Enabled || v.reviewPromptPath == "" || v.memesPath == "" {
-		return
-	}
-	rawPrompt, err := os.ReadFile(v.reviewPromptPath)
-	if err != nil || !utf8.Valid(rawPrompt) {
-		return
-	}
-	promptTpl := strings.TrimSpace(strings.TrimPrefix(string(rawPrompt), "\ufeff"))
-	if promptTpl == "" {
-		return
-	}
-
 	b.mu.Lock()
-	p := v.preset
-	if p.Model == "" {
-		p = b.cfg.Presets[b.cfg.DefaultModelID]
-	}
-	if p.Model == "" || len(b.dailySocialLogs) == 0 {
+	if len(b.dailySocialLogs) == 0 {
 		b.mu.Unlock()
 		return
 	}
-	snapshot := make(map[string][]string, len(b.dailySocialLogs))
+	cfg := b.cfg
+	snapshot := make(map[dailyLogKey][]string, len(b.dailySocialLogs))
 	for k, lines := range b.dailySocialLogs {
 		if len(lines) > 0 {
 			snapshot[k] = append([]string(nil), lines...)
 		}
 	}
-	b.dailySocialLogs = make(map[string][]string)
+	b.dailySocialLogs = make(map[dailyLogKey][]string)
 	b.mu.Unlock()
 
 	if len(snapshot) == 0 {
 		return
 	}
 
-	restoreLogs := func(sessionKey string, failed []string) {
+	restoreLogs := func(k dailyLogKey, failed []string) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		if b.dailySocialLogs == nil {
-			b.dailySocialLogs = make(map[string][]string)
+			b.dailySocialLogs = make(map[dailyLogKey][]string)
 		}
-		combined := append(append([]string(nil), failed...), b.dailySocialLogs[sessionKey]...)
+		combined := append(append([]string(nil), failed...), b.dailySocialLogs[k]...)
 		if len(combined) > maxDailySocialLogs {
 			combined = combined[len(combined)-maxDailySocialLogs:]
 		}
-		b.dailySocialLogs[sessionKey] = combined
+		b.dailySocialLogs[k] = combined
 	}
 
-	for sessionKey, lines := range snapshot {
-		if ctx.Err() != nil {
-			restoreLogs(sessionKey, lines)
+	for key, lines := range snapshot {
+		spec, ok := cfg.AgentByName(key.agent)
+		if !ok || !spec.Capabilities.Memes || spec.ReviewPromptPath == "" || spec.MemesPath == "" {
 			continue
 		}
-		memesJSON := loadMemesText(v.memesPath)
+		rawPrompt, err := os.ReadFile(spec.ReviewPromptPath)
+		if err != nil || !utf8.Valid(rawPrompt) {
+			continue
+		}
+		promptTpl := strings.TrimSpace(strings.TrimPrefix(string(rawPrompt), "\ufeff"))
+		if promptTpl == "" {
+			continue
+		}
+		p, ok := spec.ResolvePreset(cfg, "")
+		if !ok || p.Model == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			restoreLogs(key, lines)
+			continue
+		}
+		memesJSON := loadMemesText(spec.MemesPath)
 		content := strings.ReplaceAll(promptTpl, "{{EXISTING_MEMES_JSON}}", memesJSON)
 		content = strings.ReplaceAll(content, "{{TODAY_CHAT_LOGS}}", strings.Join(lines, "\n"))
 
@@ -440,31 +471,31 @@ func (b *Bot) runNightlyReviewOnce(ctx context.Context) {
 		resp, err := b.agent.Model.Complete(callCtx, p, []Message{{Role: "user", Content: content}}, []ToolDefinition{nightlyReviewTool()})
 		cancel()
 		if err != nil {
-			restoreLogs(sessionKey, lines)
-			b.logger.Warn("夜间梗库复盘请求失败", "session", sessionKey, "error", err)
-			b.emitLog(LogEvent{Source: "social", Level: "error", Session: sessionKey, Title: "夜间梗库复盘失败", Detail: err.Error(), Meta: map[string]any{"model": p.Provider + "/" + p.Model}})
+			restoreLogs(key, lines)
+			b.logger.Warn("夜间梗库复盘请求失败", "agent", spec.Name, "session", key.session, "error", err)
+			b.emitLog(LogEvent{Source: "social", Level: "error", Session: key.session, Title: "夜间梗库复盘失败", Detail: err.Error(), Meta: map[string]any{"agent": spec.Name, "model": p.Provider + "/" + p.Model}})
 			continue
 		}
 		ops, raw, err := parseNightlyReviewOps(resp)
 		if err != nil {
-			restoreLogs(sessionKey, lines)
-			b.logger.Warn("夜间梗库复盘 JSON 解析失败", "session", sessionKey, "error", err)
-			b.emitLog(LogEvent{Source: "social", Level: "error", Session: sessionKey, Title: "夜间梗库复盘解析失败", Detail: raw, Meta: map[string]any{"model": p.Provider + "/" + p.Model}})
+			restoreLogs(key, lines)
+			b.logger.Warn("夜间梗库复盘 JSON 解析失败", "agent", spec.Name, "session", key.session, "error", err)
+			b.emitLog(LogEvent{Source: "social", Level: "error", Session: key.session, Title: "夜间梗库复盘解析失败", Detail: raw, Meta: map[string]any{"agent": spec.Name, "model": p.Provider + "/" + p.Model}})
 			continue
 		}
-		added, updated, deleted, err := mergeMemes(v.memesPath, ops, maxMemeEntries)
+		added, updated, deleted, err := mergeMemes(spec.MemesPath, ops, maxMemeEntries)
 		if err != nil {
-			restoreLogs(sessionKey, lines)
-			b.logger.Warn("夜间梗库写入失败", "session", sessionKey, "error", err)
-			b.emitLog(LogEvent{Source: "social", Level: "error", Session: sessionKey, Title: "夜间梗库写入失败", Detail: err.Error()})
+			restoreLogs(key, lines)
+			b.logger.Warn("夜间梗库写入失败", "agent", spec.Name, "session", key.session, "error", err)
+			b.emitLog(LogEvent{Source: "social", Level: "error", Session: key.session, Title: "夜间梗库写入失败", Detail: err.Error(), Meta: map[string]any{"agent": spec.Name}})
 			continue
 		}
 		b.emitLog(LogEvent{
 			Source:  "social",
-			Session: sessionKey,
+			Session: key.session,
 			Title:   fmt.Sprintf("夜间梗库复盘完成 (+%d / ~%d / -%d)", added, updated, deleted),
 			Detail:  raw,
-			Meta:    map[string]any{"model": p.Provider + "/" + p.Model, "logs": len(lines)},
+			Meta:    map[string]any{"agent": spec.Name, "model": p.Provider + "/" + p.Model, "logs": len(lines)},
 		})
 	}
 }

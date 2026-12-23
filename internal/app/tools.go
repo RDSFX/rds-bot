@@ -81,13 +81,7 @@ func (r *Registry) Execute(ctx context.Context, c ToolCall) (result ToolResult, 
 	}
 	return result, err
 }
-func RegisterBuiltinTools(r *Registry) error {
-	if err := registerRecall(r); err != nil {
-		return err
-	}
-	if err := registerShortURL(r); err != nil {
-		return err
-	}
+func registerCurrentTime(r *Registry) error {
 	return r.Register(Tool{
 		Definition: ToolFunction{Name: "current_time", Description: "查询指定 IANA 时区的当前日期和时间。", Parameters: json.RawMessage(`{"type":"object","properties":{"timezone":{"type":"string","description":"IANA 时区，例如 Asia/Shanghai"}},"required":["timezone"],"additionalProperties":false}`)},
 		Timeout:    time.Second,
@@ -109,4 +103,14 @@ func RegisterBuiltinTools(r *Registry) error {
 			return ToolResult{Content: time.Now().In(location).Format(time.RFC3339)}, ctx.Err()
 		},
 	})
+}
+
+func RegisterBuiltinTools(r *Registry) error {
+	if err := registerRecall(r); err != nil {
+		return err
+	}
+	if err := registerShortURL(r); err != nil {
+		return err
+	}
+	return registerCurrentTime(r)
 }

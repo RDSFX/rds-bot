@@ -1,0 +1,13 @@
+{
+  "description": "群聊社交旁听 Agent，自然接话、玩梗、查梗并按需发送技能梗图",
+  "provider": "o_deepseek",
+  "model": "deepseek-flash",
+  "request_seconds": 30,
+  "max_steps": 8,
+  "context_bytes": 131072,
+  "window_messages": 100,
+  "reply_chunk_chars": 500,
+  "max_reply_chars": 100,
+  "max_replies_per_minute": 10,
+  "shadow_mode": false
+}

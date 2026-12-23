@@ -136,21 +136,21 @@ func TestVisionTriggerLogs(t *testing.T) {
 		Default:        DefaultChannels{Vision: DefaultImage{Provider: "p", Model: "v-model"}},
 		NoVisionModels: []NoVisionModel{{Provider: "p", Model: "text-only"}},
 	}
-	agent := &Agent{Config: cfg, Model: model, Logs: hub}
-
+	taskSpec := AgentSpec{Name: "task", Capabilities: AgentCapabilities{Vision: true}}
 	// 1. Task auto-vision logs trigger before completion.
-	ctx := context.WithValue(t.Context(), taskKey{}, &toolTask{id: 42})
-	ctx, out, err := agent.prepareTask(ctx, Incoming{
-		SelfID: "bot", Kind: "group", ChatID: "g1", Text: "看看这图", Images: []string{gifURI},
-	}, Preset{Provider: "p", Model: "text-only"})
+	prep, err := PrepareInputMedia(t.Context(), MediaPrepOptions{
+		Config: cfg, Spec: taskSpec, Preset: Preset{Provider: "p", Model: "text-only"},
+		Incoming: Incoming{SelfID: "bot", Kind: "group", ChatID: "g1", Text: "看看这图", Images: []string{gifURI}},
+		Strict:   true, Model: model, EmitLog: hub.Emit, TaskID: 42, LogSource: "task",
+	})
 	if err != nil {
-		t.Fatalf("prepareTask auto-vision failed: %v", err)
+		t.Fatalf("PrepareInputMedia auto-vision failed: %v", err)
 	}
 	if !seenBeforeComplete {
 		t.Fatal("expected trigger log to be emitted before vision model call completed")
 	}
-	if !strings.Contains(out.Text, "一只跳舞的猫 GIF") {
-		t.Fatalf("unexpected auto-vision output: %s", out.Text)
+	if !strings.Contains(prep.Incoming.Text, "一只跳舞的猫 GIF") {
+		t.Fatalf("unexpected auto-vision output: %s", prep.Incoming.Text)
 	}
 	events := hub.Snapshot(0)
 	if len(events) < 2 || events[0].Title != "触发识图（auto）" || events[1].Title != "识图完成" {
@@ -161,8 +161,7 @@ func TestVisionTriggerLogs(t *testing.T) {
 	}
 
 	// 2. understand_image tool logs trigger and completion.
-	task := ctx.Value(taskKey{}).(*toolTask)
-	if _, err := task.vision(ctx, "什么动物"); err != nil {
+	if _, err := prep.VisionFn(t.Context(), "什么动物"); err != nil {
 		t.Fatalf("understand_image failed: %v", err)
 	}
 	events = hub.Snapshot(events[len(events)-1].ID)
@@ -172,10 +171,12 @@ func TestVisionTriggerLogs(t *testing.T) {
 
 	// 3. Native vision model logs direct pass.
 	lastID := events[len(events)-1].ID
-	if _, _, err := agent.prepareTask(ctx, Incoming{
-		SelfID: "bot", Kind: "group", ChatID: "g1", Text: "直传", Images: []string{gifURI},
-	}, Preset{Provider: "p", Model: "native-vl"}); err != nil {
-		t.Fatalf("prepareTask native failed: %v", err)
+	if _, err := PrepareInputMedia(t.Context(), MediaPrepOptions{
+		Config: cfg, Spec: taskSpec, Preset: Preset{Provider: "p", Model: "native-vl"},
+		Incoming: Incoming{SelfID: "bot", Kind: "group", ChatID: "g1", Text: "直传", Images: []string{gifURI}},
+		Strict:   true, Model: model, EmitLog: hub.Emit, TaskID: 42, LogSource: "task",
+	}); err != nil {
+		t.Fatalf("PrepareInputMedia native failed: %v", err)
 	}
 	events = hub.Snapshot(lastID)
 	if len(events) != 1 || events[0].Title != "触发图片直传" || events[0].Meta["mimes"] != "image/gif" {
@@ -185,16 +186,20 @@ func TestVisionTriggerLogs(t *testing.T) {
 	// 4. Social vision logs trigger before completion.
 	seenBeforeComplete = false
 	socialHub := NewLogHub(64)
-	socialAgent := &Agent{Config: cfg, Model: fakeModel{fn: func(_ context.Context, _ Preset, _ []Message) (Message, error) {
+	socialModel := fakeModel{fn: func(_ context.Context, _ Preset, _ []Message) (Message, error) {
 		for _, ev := range socialHub.Snapshot(0) {
 			if ev.Title == "触发社交识图" {
 				seenBeforeComplete = true
 			}
 		}
 		return Message{Role: "assistant", Content: "群友发了跳舞猫动图"}, nil
-	}}, Logs: socialHub}
-	bot := NewBot(cfg, nil, nil, socialAgent, nil)
-	bot.prepareSocialImages(t.Context(), cfg, "bot:group:g1", Preset{Provider: "p", Model: "text-only"}, Incoming{ID: "m1", Text: "哈哈", Images: []string{gifURI}})
+	}}
+	socialSpec := AgentSpec{Name: "social", Capabilities: AgentCapabilities{DecisionMode: true, Vision: true}}
+	_, _ = PrepareInputMedia(t.Context(), MediaPrepOptions{
+		Config: cfg, Spec: socialSpec, Preset: Preset{Provider: "p", Model: "text-only"},
+		Incoming: Incoming{SelfID: "bot", Kind: "group", ChatID: "g1", ID: "m1", Text: "哈哈", Images: []string{gifURI}},
+		Strict:   false, Model: socialModel, EmitLog: socialHub.Emit, LogSource: "social",
+	})
 	if !seenBeforeComplete {
 		t.Fatal("expected social vision trigger log before model call completed")
 	}
@@ -223,8 +228,9 @@ func TestVisionSecondsIndependentTimeout(t *testing.T) {
 	cfg.Limits.VisionSeconds = 2
 
 	// Verify understand_image tool registration uses vision_seconds.
-	reg := NewRegistry()
-	if err := RegisterConfiguredTools(reg, cfg); err != nil {
+	spec := AgentSpec{Name: "task", Capabilities: AgentCapabilities{Vision: true}}
+	reg, err := BuildAgentRegistry(cfg, spec, nil, CapabilityDeps{})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if tool, ok := reg.tools["understand_image"]; !ok || tool.Timeout != 2*time.Second {
@@ -244,10 +250,11 @@ func TestVisionSecondsIndependentTimeout(t *testing.T) {
 		return Message{Role: "assistant", Content: "ok"}, nil
 	}}
 	gifURI := "data:image/gif;base64," + base64.StdEncoding.EncodeToString(makeTestGIFBytes(48))
-	agent := &Agent{Config: cfg, Model: model}
-	if _, _, err := agent.prepareTask(t.Context(), Incoming{
-		SelfID: "bot", Kind: "group", ChatID: "g1", Text: "hi", Images: []string{gifURI},
-	}, Preset{Provider: "p", Model: "text-only"}); err != nil {
+	if _, err := PrepareInputMedia(t.Context(), MediaPrepOptions{
+		Config: cfg, Spec: spec, Preset: Preset{Provider: "p", Model: "text-only"},
+		Incoming: Incoming{SelfID: "bot", Kind: "group", ChatID: "g1", Text: "hi", Images: []string{gifURI}},
+		Strict:   true, Model: model,
+	}); err != nil {
 		t.Fatalf("prepareTask failed: %v", err)
 	}
 	if deadlineRemaining <= 0 || deadlineRemaining > 1500*time.Millisecond {
@@ -256,8 +263,12 @@ func TestVisionSecondsIndependentTimeout(t *testing.T) {
 
 	// Verify social vision enforces vision_seconds independently of social request_seconds.
 	deadlineRemaining = 0
-	bot := NewBot(cfg, nil, nil, &Agent{Config: cfg, Model: model}, nil)
-	bot.prepareSocialImages(t.Context(), cfg, "bot:group:g1", Preset{Provider: "p", Model: "text-only"}, Incoming{ID: "m1", Images: []string{gifURI}})
+	socialSpec := AgentSpec{Name: "social", Capabilities: AgentCapabilities{DecisionMode: true, Vision: true}}
+	_, _ = PrepareInputMedia(t.Context(), MediaPrepOptions{
+		Config: cfg, Spec: socialSpec, Preset: Preset{Provider: "p", Model: "text-only"},
+		Incoming: Incoming{SelfID: "bot", Kind: "group", ChatID: "g1", ID: "m1", Images: []string{gifURI}},
+		Strict:   false, Model: model, LogSource: "social",
+	})
 	if deadlineRemaining <= 0 || deadlineRemaining > 1500*time.Millisecond {
 		t.Fatalf("unexpected social vision deadline remaining: %v", deadlineRemaining)
 	}

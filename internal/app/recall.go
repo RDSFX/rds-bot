@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -42,19 +41,18 @@ func recallResult(ctx context.Context, b json.RawMessage) (ToolResult, error) {
 		return ToolResult{}, fmt.Errorf("历史工具参数无效")
 	}
 	var status, content string
-	var archived sql.NullBool
-	err := scope.store.db.QueryRowContext(ctx, `SELECT c.status,NULLIF(c.result,'')::json->>'content',k.archived
+	var archived bool
+	err := scope.store.db.QueryRowContext(ctx, `SELECT c.status,NULLIF(c.result,'')::json->>'content',c.archived
  FROM tasks cur JOIN sessions s ON s.key=cur.session AND s.generation=cur.generation
  JOIN tasks prev ON prev.session=cur.session AND prev.generation=cur.generation AND prev.usable AND prev.id<cur.id
- JOIN tool_calls c ON c.task=prev.id LEFT JOIN tool_costs k ON k.task=c.task AND k.call_id=c.call_id
+ JOIN tool_calls c ON c.task_id=prev.id
  WHERE cur.id=$1 AND prev.id=$2 AND c.call_id=$3 AND c.name<>$4 AND c.result<>''`, scope.current, args.Task, args.Call, recallName).Scan(&status, &content, &archived)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("历史工具结果不可用")
 	}
-	// Legacy records have no cost row. Only open the deterministic archive path.
 	path := outputPath(scope.dataDir, args.Task, args.Call)
 	var reader io.ReaderAt = strings.NewReader(content)
-	if archived.Bool || (!archived.Valid && strings.HasSuffix(content, "\n完整 UTF-8 输出文件 "+path)) {
+	if archived {
 		f, err := os.Open(path)
 		if err != nil {
 			return ToolResult{}, fmt.Errorf("工具归档不可用")

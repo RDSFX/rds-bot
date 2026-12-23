@@ -78,20 +78,18 @@ type NoVisionModel struct {
 type ToolSettings struct {
 	WebProvider        string `json:"web_provider"`
 	SkillsDir          string `json:"skills_dir"`
-	HostTools          bool   `json:"host_tools"`
-	AllowShell         bool   `json:"allow_shell"`
 	GenerationProvider string `json:"-"`
 }
 type Config struct {
-	Interaction    InteractionConfig `json:"-"`
-	Tools          ToolSettings      `json:"-"`
-	chatCursors    *sync.Map         // 渠道名 -> *atomic.Uint64，刷新配置时保留轮询位置
+	Agents         map[string]AgentSpec `json:"-"`
+	Routing        AgentRouting         `json:"-"`
+	Tools          ToolSettings         `json:"-"`
+	chatCursors    *sync.Map            // 渠道名 -> *atomic.Uint64，刷新配置时保留轮询位置
 	Directory      string
 	Database       string `json:"database"`
 	PasswordFile   string `json:"password_file"`
 	DataDir        string `json:"data_dir"`
 	LogAddr        string `json:"log_addr"`
-	SystemPrompt   string `json:"-"`
 	VisionPrompt   string `json:"-"`
 	DefaultModelID string `json:"-"`
 	ProvidersDir   string
@@ -178,15 +176,6 @@ func LoadConfig(directory string) (Config, error) {
 	}
 	if err = decodeFile(filepath.Join(absolute, "limits.json"), &c.Limits); err != nil {
 		return c, err
-	}
-	promptPath := filepath.Join(absolute, "system_prompt.md")
-	if data, e := os.ReadFile(promptPath); e == nil {
-		if !utf8.Valid(data) {
-			return c, fmt.Errorf("%s 必须为 UTF-8", promptPath)
-		}
-		c.SystemPrompt = strings.TrimPrefix(string(data), "\ufeff")
-	} else if !os.IsNotExist(e) {
-		return c, e
 	}
 	visionPromptPath := filepath.Join(absolute, "vision_prompt.md")
 	if data, e := os.ReadFile(visionPromptPath); e == nil {
@@ -382,10 +371,7 @@ func LoadConfig(directory string) (Config, error) {
 		c.Tools.SkillsDir = filepath.Join(absolute, dir)
 	}
 	c.DefaultModelID = chooseDefaultModel(c.Models, c.Default.Chat)
-	if len(c.SystemPrompt) > c.Limits.InputBytes {
-		return c, fmt.Errorf("系统提示词过长")
-	}
-	err = c.loadInteraction()
+	err = c.loadAgents()
 	return c, err
 }
 func (p *ProviderConfig) prepare(name string, cursors *sync.Map) error {

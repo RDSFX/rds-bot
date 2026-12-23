@@ -23,12 +23,9 @@ type Bot struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	mu              sync.Mutex
-	sessions           map[string]*session
-	dailySocialLogs    map[string][]string
-	socialSkills       map[string]skill
-	socialSkillsLoaded bool
-	socialSkillsMu     sync.Mutex
-	socialSlots        chan struct{}
+	sessions        map[string]*session
+	dailySocialLogs map[dailyLogKey][]string
+	socialSlots     chan struct{}
 	semaphore       chan struct{}
 	pending         int
 	stopped         bool
@@ -47,14 +44,17 @@ type session struct {
 	socialWaiting bool
 }
 type job struct {
-	incoming    Incoming
-	taskID      int64
-	social      bool
-	socialMsgID int64
-	generation  int64
-	epoch       int64
-	feedback    string
-	control     bool
+	incoming      Incoming
+	taskID        int64
+	social        bool
+	route         string
+	agentName     string
+	ambientDirect bool
+	socialMsgID   int64
+	generation    int64
+	epoch         int64
+	feedback      string
+	control       bool
 }
 
 func NewBot(cfg Config, store *Store, transport Transport, agent *Agent, logger *slog.Logger) *Bot {
@@ -65,9 +65,30 @@ func NewBot(cfg Config, store *Store, transport Transport, agent *Agent, logger 
 	if agent != nil {
 		logs = agent.Logs
 	}
-	b := &Bot{cfg: cfg, store: store, transport: transport, agent: agent, Logs: logs, logger: logger, sessions: make(map[string]*session), notices: make(chan job, 16), semaphore: make(chan struct{}, cfg.Limits.Concurrency)}
+	b := &Bot{
+		cfg:       cfg,
+		store:     store,
+		transport: transport,
+		agent:     agent,
+		Logs:      logs,
+		logger:    logger,
+		sessions:  make(map[string]*session),
+		notices:   make(chan job, 16),
+		semaphore: make(chan struct{}, max(1, cfg.Limits.Concurrency)),
+	}
 	if agent != nil {
 		agent.configFn = b.configSnapshot
+		if len(agent.Registries) == 0 && len(cfg.Agents) > 0 {
+			if regs, _, err := BuildAgentRegistries(cfg, CapabilityDeps{
+				HTTP:   agent.HTTP,
+				Config: b.configSnapshot,
+				Log:    b.emitLog,
+			}); err == nil {
+				agent.Registries = regs
+			} else {
+				logger.Warn("初始化 Agent 能力注册表失败", "error", err)
+			}
+		}
 	}
 	return b
 }
@@ -86,7 +107,7 @@ func (b *Bot) configSnapshot() Config {
 func (b *Bot) Start(parent context.Context) {
 	b.ctx, b.cancel = context.WithCancel(parent)
 	b.socialSlots = make(chan struct{}, max(1, b.cfg.Limits.Concurrency))
-	if b.cfg.Interaction.Enabled && b.cfg.Interaction.reviewPromptPath != "" && b.cfg.Interaction.memesPath != "" {
+	if b.hasNightlyReviewAgent() {
 		b.workers.Add(1)
 		go b.runNightlyReviewLoop()
 	}
@@ -137,46 +158,92 @@ func (b *Bot) Receive(m Incoming) error {
 		if !contains(b.cfg.Access.Groups, m.ChatID) {
 			return nil
 		}
-
 	} else if !b.cfg.Access.Private {
 		return nil
 	}
 	name, arg := command(m.Text)
 	cmd := isCommand(name)
 	cfgSnap := b.configSnapshot()
-	socialEnabled := cfgSnap.Interaction.Enabled && m.Kind == "group" && contains(cfgSnap.Interaction.Groups, m.ChatID)
+
+	var route string
+	var routeAgent AgentSpec
+	hasRouteAgent := false
+	ambientDirect := false
 	knownPeerReply := false
-	if m.Kind == "group" && !m.Mention && !cmd && m.ReplyID != "" && socialEnabled {
-		if peer, err := b.store.SocialKnownPeerReply(m.Key(), m.ReplyID); err == nil && peer {
-			knownPeerReply = true
+
+	if !cmd {
+		if m.Kind == "private" {
+			route = RoutePrivate
+			routeAgent, hasRouteAgent = cfgSnap.ResolveAgentByRoute(route, m.ChatID)
+			if !hasRouteAgent {
+				if len(cfgSnap.Agents) > 0 {
+					return nil
+				}
+				routeAgent = cfgSnap.DefaultDirectAgent()
+			}
+		} else if m.Mention {
+			route = RouteMention
+			routeAgent, hasRouteAgent = cfgSnap.ResolveAgentByRoute(route, m.ChatID)
+			if !hasRouteAgent {
+				if len(cfgSnap.Agents) > 0 {
+					return nil
+				}
+				routeAgent = cfgSnap.DefaultDirectAgent()
+			}
+		} else {
+			if m.ReplyID != "" && cfgSnap.HasAmbientDecision(m.ChatID) {
+				if peer, err := b.store.KnownPeerReply(m.Key(), m.ReplyID); err == nil && peer {
+					knownPeerReply = true
+				}
+			}
 		}
 	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.stopped || b.ctx.Err() != nil {
 		return context.Canceled
 	}
-	if m.Kind == "group" && !m.Mention && !cmd {
-		if m.ReplyID == "" {
-			if !socialEnabled {
-				return nil
-			}
-			return b.admitSocialLocked(m)
+
+	if !cmd {
+		if m.Kind == "private" && routeAgent.Capabilities.DecisionMode {
+			return b.admitDecisionLocked(m, route, routeAgent)
 		}
-		if knownPeerReply {
-			return b.admitSocialLocked(m)
+		if m.Kind == "group" && m.Mention && routeAgent.Capabilities.DecisionMode {
+			return b.admitDecisionLocked(m, route, routeAgent)
+		}
+		if m.Kind == "group" && !m.Mention {
+			if m.ReplyID == "" || knownPeerReply {
+				route = RouteAmbient
+				amb, ok := cfgSnap.ResolveAgentByRoute(route, m.ChatID)
+				if !ok {
+					return nil
+				}
+				if amb.Capabilities.DecisionMode {
+					return b.admitDecisionLocked(m, route, amb)
+				}
+				routeAgent = amb
+				hasRouteAgent = true
+				ambientDirect = true
+			}
 		}
 	}
+
 	generation, preset, err := b.store.Session(m.Key(), b.cfg.DefaultModelID)
 	if err != nil {
 		return err
 	}
-	id, accepted, err := b.store.Receive(m, generation)
+	id, accepted, err := b.store.ReceiveRouted(m, generation, route, routeAgent.Name)
 	if err != nil || !accepted {
 		return err
 	}
-	if m.Mention && !cmd && socialEnabled {
-		b.recordDailySocialLocked(m)
+	if m.Kind == "group" && m.Mention && !cmd {
+		if amb, ok := cfgSnap.AmbientAgent(m.ChatID); ok {
+			b.recordDailySocialLocked(amb, m)
+		}
+		if hasRouteAgent {
+			b.recordDailySocialLocked(routeAgent, m)
+		}
 	}
 	s := b.sessions[m.Key()]
 	if s == nil {
@@ -191,7 +258,15 @@ func (b *Bot) Receive(m Incoming) error {
 	if m.Mention && !cmd {
 		s.socialWaiting = false
 	}
-	j := job{incoming: m, taskID: id, generation: s.generation, epoch: s.epoch}
+	j := job{
+		incoming:      m,
+		taskID:        id,
+		route:         route,
+		agentName:     routeAgent.Name,
+		ambientDirect: ambientDirect,
+		generation:    s.generation,
+		epoch:         s.epoch,
+	}
 	admin := m.Kind == "private" || contains(b.cfg.Access.Admins, m.UserID)
 	if (name == "/stop" || name == "/new" || name == "/meme" || name == "/provider" && arg != "") && !admin {
 		j.feedback = "此操作需要配置管理员权限"
@@ -286,12 +361,15 @@ func (b *Bot) drain(s *session) {
 }
 
 // triggered returns a quote only when it was needed to authorize a group reply.
-func (b *Bot) triggered(ctx context.Context, m Incoming) (*QuotedMessage, bool, error) {
+func (b *Bot) triggered(ctx context.Context, m Incoming, ambientDirect bool) (*QuotedMessage, bool, error) {
 	name, _ := command(m.Text)
 	cmd := isCommand(name)
-	authorized := m.Kind == "private" || m.Mention || cmd
+	authorized := m.Kind == "private" || m.Mention || cmd || ambientDirect
 	if m.ReplyID == "" || cmd {
 		return nil, authorized, nil
+	}
+	if ambientDirect {
+		return nil, true, nil
 	}
 	ownFromStore := false
 	if m.Kind == "group" && !m.Mention {
@@ -311,57 +389,6 @@ func (b *Bot) triggered(ctx context.Context, m Incoming) (*QuotedMessage, bool, 
 	return &quote, authorized || ownFromStore || quote.IsBot, nil
 }
 
-func (b *Bot) resolveAudio(ctx context.Context, source string) (string, error) {
-	if resolver, ok := b.transport.(interface {
-		ResolveAudio(context.Context, string) (string, error)
-	}); ok {
-		return resolver.ResolveAudio(ctx, source)
-	}
-	return source, nil
-}
-
-func (b *Bot) prepareQuote(ctx context.Context, m Incoming, quote *QuotedMessage) (Incoming, error) {
-	if m.ReplyID == "" {
-		return m, nil
-	}
-	if quote == nil {
-		value, err := b.transport.Quote(ctx, m)
-		if err != nil {
-			return m, err
-		}
-		quote = &value
-	}
-	if len(quote.Images)+len(m.Images) > 4 {
-		return m, &UserError{Message: "当前消息与引用消息合计最多支持 4 张图片"}
-	}
-	hasSender := quote.UserID != "" || quote.Name != ""
-	if hasSender || quote.Text != "" || quote.Audio != "" || len(quote.Images) > 0 {
-		label := quote.Text
-		if hasSender {
-			label = "原发言者 " + senderIdentity(quote.Name, quote.UserID)
-			if quote.Text != "" {
-				label += "\n" + quote.Text
-			}
-		}
-		if quote.Audio != "" {
-			src, err := b.resolveAudio(ctx, quote.Audio)
-			if err != nil {
-				return m, &UserError{Message: "无法读取引用语音，请重新发送", Cause: err}
-			}
-			transcript, err := b.configSnapshot().transcribe(ctx, src)
-			if err != nil {
-				return m, &UserError{Message: "引用语音转写失败，请改发文字", Cause: err}
-			}
-			label += "\n[引用语音转写]\n" + transcript
-		}
-		if len(quote.Images) > 0 {
-			label += fmt.Sprintf("\n[引用图片 %d 张，附在本轮图片列表开头]", len(quote.Images))
-		}
-		m.Text = "[引用内容]\n" + label + "\n[当前发言]\n" + m.Text
-	}
-	m.Images = append(append([]string(nil), quote.Images...), m.Images...)
-	return m, nil
-}
 func (b *Bot) runJob(s *session, j job) {
 	b.mu.Lock()
 	if s.epoch != j.epoch || s.generation != j.generation {
@@ -383,11 +410,16 @@ func (b *Bot) runJob(s *session, j job) {
 		}
 		return
 	}
+	cfg := b.configSnapshot()
 	if j.social {
-		b.runSocialJob(ctx, s, j, nil)
+		spec, ok := cfg.AgentByName(j.agentName)
+		if !ok {
+			return
+		}
+		b.runDecisionJob(ctx, s, j, nil, spec)
 		return
 	}
-	quote, accepted, quoteErr := b.triggered(ctx, j.incoming)
+	quote, accepted, quoteErr := b.triggered(ctx, j.incoming, j.ambientDirect)
 	if quoteErr != nil {
 		status := "failed"
 		if ctx.Err() != nil {
@@ -400,12 +432,27 @@ func (b *Bot) runJob(s *session, j job) {
 		}
 		return
 	}
+	var spec AgentSpec
+	hasSpec := false
+	route := j.route
 	if !accepted {
-		b.record(b.store.Status(j.taskID, "ignored", nil, false), j.taskID)
 		if j.incoming.Kind == "group" && !j.incoming.Mention && ctx.Err() == nil {
-			b.handleFallbackSocial(ctx, s, j, quote)
+			if amb, ok := cfg.ResolveAgentByRoute(RouteAmbient, j.incoming.ChatID); ok {
+				route = RouteAmbient
+				if amb.Capabilities.DecisionMode {
+					b.record(b.store.Status(j.taskID, "ignored", nil, false), j.taskID)
+					b.handleFallbackDecision(ctx, s, j, quote, route, amb)
+					return
+				}
+				spec = amb
+				hasSpec = true
+				accepted = true
+			}
 		}
-		return
+		if !accepted {
+			b.record(b.store.Status(j.taskID, "ignored", nil, false), j.taskID)
+			return
+		}
 	}
 
 	name, arg := command(j.incoming.Text)
@@ -428,7 +475,7 @@ func (b *Bot) runJob(s *session, j job) {
 		return
 	}
 	if name == "/meme" {
-		text, err := b.memeCommand(arg)
+		text, err := b.memeCommand(j.incoming.Kind, j.incoming.ChatID, arg)
 		level := "info"
 		if err != nil {
 			level = "error"
@@ -437,7 +484,7 @@ func (b *Bot) runJob(s *session, j job) {
 		}
 		b.emitLog(LogEvent{Source: "command", Level: level, Session: j.incoming.Key(), TaskID: j.taskID, Title: "执行指令 /meme " + arg, Detail: text, Meta: map[string]any{"user": j.incoming.Name}})
 		b.record(b.store.Status(j.taskID, "completed", nil, false), j.taskID)
-		b.sendTextChunked(s, j, text)
+		b.sendTextChunked(s, j, text, cfg.Limits.ReplyChunkChars)
 		return
 	}
 	if name == "/provider" {
@@ -450,23 +497,68 @@ func (b *Bot) runJob(s *session, j job) {
 		}
 		b.emitLog(LogEvent{Source: "command", Level: level, Session: j.incoming.Key(), TaskID: j.taskID, Title: "执行指令 /provider " + arg, Detail: text, Meta: map[string]any{"user": j.incoming.Name, "changed": changed}})
 		b.record(b.store.Status(j.taskID, "completed", nil, false), j.taskID)
-		b.sendTextChunked(s, j, text)
+		b.sendTextChunked(s, j, text, cfg.Limits.ReplyChunkChars)
 		return
 	}
 
-	if preset == "" {
-		b.record(b.store.Status(j.taskID, "failed", fmt.Errorf("尚未获取可用模型"), false), j.taskID)
-		b.send(s, j, "当前没有已缓存的模型，请先发送 /provider refresh，再用 /provider <ID> 选择模型", nil)
+	// Resolve route & AgentSpec for this message (direct or decision-mode mention reply).
+	if route == "" {
+		if j.incoming.Kind == "private" {
+			route = RoutePrivate
+		} else {
+			route = RouteMention
+		}
+	}
+	if !hasSpec {
+		if j.agentName != "" {
+			spec, hasSpec = cfg.AgentByName(j.agentName)
+		}
+		if !hasSpec {
+			spec, hasSpec = cfg.ResolveAgentByRoute(route, j.incoming.ChatID)
+		}
+		if !hasSpec {
+			if len(cfg.Agents) > 0 {
+				b.record(b.store.Status(j.taskID, "ignored", nil, false), j.taskID)
+				return
+			}
+			spec = cfg.DefaultDirectAgent()
+		}
+	}
+	if spec.Capabilities.DecisionMode {
+		b.record(b.store.Status(j.taskID, "ignored", nil, false), j.taskID)
+		if ctx.Err() == nil {
+			b.handleFallbackDecision(ctx, s, j, quote, route, spec)
+		}
 		return
 	}
-	b.mu.Lock()
-	p, ok := b.cfg.Presets[preset]
-	b.mu.Unlock()
+
+	var p Preset
+	var ok bool
+	usedPresetID := preset
+	if spec.Config.Provider != "" && spec.Config.Model != "" || spec.Preset.Model != "" {
+		p, ok = spec.ResolvePreset(cfg, preset)
+		usedPresetID = p.ID
+	} else {
+		if preset == "" {
+			b.record(b.store.Status(j.taskID, "failed", fmt.Errorf("尚未获取可用模型"), false), j.taskID)
+			b.send(s, j, "当前没有已缓存的模型，请先发送 /provider refresh，再用 /provider <ID> 选择模型", nil)
+			return
+		}
+		b.mu.Lock()
+		p, ok = b.cfg.Presets[preset]
+		b.mu.Unlock()
+		if !ok {
+			b.record(b.store.Status(j.taskID, "failed", fmt.Errorf("模型 ID %s 已从配置移除，请使用 /provider refresh 更新目录", preset), false), j.taskID)
+			b.send(s, j, "当前模型已从列表移除，请使用 /provider refresh 刷新", nil)
+			return
+		}
+	}
 	if !ok {
-		b.record(b.store.Status(j.taskID, "failed", fmt.Errorf("模型 ID %s 已从配置移除，请使用 /provider refresh 更新目录", preset), false), j.taskID)
-		b.send(s, j, "当前模型已从列表移除，请使用 /provider refresh 刷新", nil)
+		b.record(b.store.Status(j.taskID, "failed", fmt.Errorf("Agent %s 未配置可用模型", spec.Name), false), j.taskID)
+		b.send(s, j, "当前没有可用模型，请检查配置或刷新模型缓存", nil)
 		return
 	}
+
 	select {
 	case b.semaphore <- struct{}{}:
 		defer func() { <-b.semaphore }()
@@ -474,7 +566,7 @@ func (b *Bot) runJob(s *session, j job) {
 		b.record(b.store.Status(j.taskID, "cancelled", ctx.Err(), false), j.taskID)
 		return
 	}
-	if err := b.store.Start(j.taskID, preset, p); err != nil {
+	if err := b.store.StartRouted(j.taskID, route, spec.Name, usedPresetID, p); err != nil {
 		b.record(err, j.taskID)
 		return
 	}
@@ -482,19 +574,7 @@ func (b *Bot) runJob(s *session, j job) {
 		b.record(b.store.Status(j.taskID, "cancelled", ctx.Err(), false), j.taskID)
 		return
 	}
-	incoming, err := b.prepareQuote(ctx, j.incoming, quote)
-	if err != nil {
-		err = fmt.Errorf("读取引用消息: %w", err)
-	}
-	if err == nil && len(incoming.Images) > 0 {
-		if resolver, ok := b.transport.(ImageResolver); ok {
-			incoming.Images, err = resolver.ResolveImages(ctx, incoming.Images)
-			if err != nil {
-				err = fmt.Errorf("获取消息图片: %w", err)
-			}
-		}
-	}
-	var text string
+
 	task := &toolTask{}
 	ctx = context.WithValue(ctx, taskKey{}, task)
 	defer func() {
@@ -502,19 +582,29 @@ func (b *Bot) runJob(s *session, j job) {
 			b.record(os.RemoveAll(task.dir), j.taskID)
 		}
 	}()
+
+	var text string
 	var attachments []Attachment
 	var usable bool
+	prepped, err := PrepareInputMedia(ctx, MediaPrepOptions{
+		Config:    cfg,
+		Spec:      spec,
+		Preset:    p,
+		Incoming:  j.incoming,
+		Quote:     quote,
+		Strict:    true,
+		Transport: b.transport,
+		Store:     b.store,
+		Model:     b.agent.Model,
+		HTTP:      b.agent.HTTP,
+		Logger:    b.logger,
+		EmitLog:   b.emitLog,
+		TaskID:    j.taskID,
+		LogSource: "task",
+	})
 	if err == nil {
-		if incoming.Audio != "" {
-			incoming.Audio, err = b.resolveAudio(ctx, incoming.Audio)
-			if err != nil {
-				err = &UserError{Message: "无法读取语音", Cause: err}
-			}
-		}
-		if err == nil {
-			b.emitLog(LogEvent{Source: "task", Session: j.incoming.Key(), TaskID: j.taskID, Title: "开始任务", Detail: incoming.Text, Meta: map[string]any{"user": incoming.Name, "model": p.Provider + "/" + p.Model}})
-			text, attachments, usable, err = b.agent.Run(ctx, j.taskID, incoming, j.generation, p)
-		}
+		b.emitLog(LogEvent{Source: "task", Session: j.incoming.Key(), TaskID: j.taskID, Title: "开始任务", Detail: prepped.Incoming.Text, Meta: map[string]any{"agent": spec.Name, "route": route, "user": j.incoming.Name, "model": p.Provider + "/" + p.Model}})
+		text, attachments, usable, err = b.agent.RunWithSpec(ctx, j.taskID, prepped.Incoming, j.generation, route, p, spec, &prepped)
 	} else if ctx.Err() == nil {
 		var userError *UserError
 		if !errors.As(err, &userError) {
@@ -526,9 +616,9 @@ func (b *Bot) runJob(s *session, j job) {
 		if errors.Is(err, context.Canceled) {
 			status = "cancelled"
 		}
-		b.emitLog(LogEvent{Source: "task", Level: "error", Session: j.incoming.Key(), TaskID: j.taskID, Title: "任务" + status, Detail: err.Error(), Meta: map[string]any{"model": p.Provider + "/" + p.Model}})
+		b.emitLog(LogEvent{Source: "task", Level: "error", Session: j.incoming.Key(), TaskID: j.taskID, Title: "任务" + status, Detail: err.Error(), Meta: map[string]any{"agent": spec.Name, "model": p.Provider + "/" + p.Model}})
 		b.record(b.store.Status(j.taskID, status, err, usable), j.taskID)
-		b.logger.Warn("执行失败", "task", j.taskID, "preset", preset, "error", err)
+		b.logger.Warn("执行失败", "task", j.taskID, "agent", spec.Name, "preset", usedPresetID, "error", err)
 		if !errors.Is(err, context.Canceled) {
 			feedback := "执行失败，请检查运行日志后重试"
 			var userError *UserError
@@ -554,8 +644,9 @@ func (b *Bot) runJob(s *session, j job) {
 	if !valid {
 		return
 	}
-	b.emitLog(LogEvent{Source: "task", Session: j.incoming.Key(), TaskID: j.taskID, Title: "任务完成", Detail: text, Meta: map[string]any{"model": p.Provider + "/" + p.Model, "attachments": len(attachments)}})
-	firstMsgID, ok := b.sendTextChunked(s, j, CleanMarkdown(text))
+	b.emitLog(LogEvent{Source: "task", Session: j.incoming.Key(), TaskID: j.taskID, Title: "任务完成", Detail: text, Meta: map[string]any{"agent": spec.Name, "model": p.Provider + "/" + p.Model, "attachments": len(attachments)}})
+	chunkChars := spec.EffectiveReplyChunkChars(cfg.Limits.ReplyChunkChars)
+	firstMsgID, ok := b.sendTextChunked(s, j, CleanMarkdown(text), chunkChars)
 	if !ok {
 		return
 	}
@@ -568,11 +659,13 @@ func (b *Bot) runJob(s *session, j job) {
 			firstMsgID = msgID
 		}
 	}
-	b.recordTaskReplyToSocial(j.incoming, j.generation, text, attachments, firstMsgID)
+	b.finalizeTaskReplyMessage(j.taskID, text, attachments, firstMsgID)
 }
 
-func (b *Bot) sendTextChunked(s *session, j job, text string) (string, bool) {
-	chunkSize := b.configSnapshot().Limits.ReplyChunkChars
+func (b *Bot) sendTextChunked(s *session, j job, text string, chunkSize int) (string, bool) {
+	if chunkSize <= 0 {
+		chunkSize = b.configSnapshot().Limits.ReplyChunkChars
+	}
 	if chunkSize <= 0 {
 		chunkSize = 500
 	}
@@ -769,6 +862,7 @@ func (b *Bot) providerCommand(ctx context.Context, s *session, current, arg stri
 			newProviders[k] = v
 		}
 		b.cfg.ChatProviders = newProviders
+		b.cfg.RefreshAgentPresets()
 		for id, m := range b.cfg.Models {
 			if !active[m.Provider] {
 				delete(b.cfg.Models, id)

@@ -62,7 +62,7 @@ func (f *fakeTransport) Quote(context.Context, Incoming) (QuotedMessage, error) 
 	return f.quote, f.quoteErr
 }
 func testConfig() Config {
-	c := Config{DefaultModelID: "one", SystemPrompt: "system", Presets: map[string]Preset{
+	c := Config{DefaultModelID: "one", Presets: map[string]Preset{
 		"one": {Model: "one"},
 		"two": {Model: "two"},
 	}}
@@ -80,6 +80,28 @@ func testConfig() Config {
 	c.Limits.InputBytes = 16000
 	c.Limits.ToolBytes = 16000
 	c.Limits.ContextBytes = 128 * 1024
+	c.Agents = map[string]AgentSpec{
+		"task": {
+			Name:   "task",
+			Prompt: "system",
+			Capabilities: AgentCapabilities{
+				Quote:            true,
+				Audio:            true,
+				Vision:           true,
+				WebSearch:        true,
+				WebFetch:         true,
+				CurrentTime:      true,
+				ShortURL:         true,
+				RecallToolResult: true,
+				ReadSkill:        true,
+				FileTools:        true,
+				AttachFile:       true,
+				RunSkill:         true,
+				Shell:            true,
+			},
+		},
+	}
+	c.Routing = AgentRouting{Private: "task", Mention: "task"}
 	return c
 }
 func setupBot(t *testing.T, c Config, model fakeModel) (*Bot, *Store, *fakeTransport) {
@@ -555,6 +577,17 @@ func TestConfigUTF8ValidationAndDefaults(t *testing.T) {
 	write(filepath.Join(chatDir, "test.json"), provider)
 	write(filepath.Join(imageDir, "test.json"), map[string]any{"model": "vision", "base_url": provider.BaseURL, "api_keys": []string{"x", "y"}})
 	write(filepath.Join(providerDir, "default.json"), map[string]any{"chat": "test", "vision": map[string]string{"provider": "test", "model": "vision"}})
+	agentDir := filepath.Join(dir, ".agent")
+	taskDir := filepath.Join(agentDir, "task")
+	if err := os.MkdirAll(taskDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(agentDir, "routing.json"), map[string]any{"private": "task", "mention": "task", "ambient": ""})
+	write(filepath.Join(taskDir, "config.json"), map[string]any{})
+	write(filepath.Join(taskDir, "capabilities.json"), map[string]any{"quote": true, "audio": true, "vision": true})
+	if err := os.WriteFile(filepath.Join(taskDir, "prompt.md"), []byte("system prompt"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	loaded, err := LoadConfig(dir)
 	if err != nil {
 		t.Fatal(err)

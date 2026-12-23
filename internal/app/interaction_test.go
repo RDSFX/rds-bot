@@ -16,8 +16,63 @@ import (
 
 func socialConfig() Config {
 	c := testConfig()
-	c.Interaction = InteractionConfig{Enabled: true, Shadow: true, Groups: []string{"group"}, Window: 10, Budget: 4096, Timeout: 2, MaxChars: 20, Rate: 1, prompt: "测试人格", preset: Preset{Model: "social"}}
+	amb := "social"
+	c.Agents["social"] = AgentSpec{
+		Name:   "social",
+		Prompt: "测试人格",
+		Config: AgentBasicConfig{
+			ShadowMode:          true,
+			WindowMessages:      10,
+			ContextBytes:        4096,
+			RequestSeconds:      2,
+			MaxReplyChars:       20,
+			MaxRepliesPerMinute: 1,
+		},
+		Capabilities: AgentCapabilities{
+			DecisionMode: true,
+			Quote:        true,
+			Audio:        true,
+			Vision:       true,
+		},
+		Preset: Preset{Model: "social"},
+	}
+	c.Routing.Groups = map[string]GroupRouteOverride{
+		"group": {Ambient: &amb},
+	}
 	return c
+}
+func setSocialShadow(c *Config, shadow bool) {
+	s := c.Agents["social"]
+	s.Config.ShadowMode = shadow
+	c.Agents["social"] = s
+}
+func testDecisionSpec(prompt, memesPath string, maxChars, budget, maxSteps int) AgentSpec {
+	return AgentSpec{
+		Name:   "social",
+		Prompt: prompt,
+		Config: AgentBasicConfig{
+			ContextBytes:   budget,
+			RequestSeconds: 5,
+			MaxSteps:       maxSteps,
+			MaxReplyChars:  maxChars,
+		},
+		Capabilities: AgentCapabilities{
+			DecisionMode:   true,
+			Memes:          memesPath != "",
+			MemeLookupGate: memesPath != "",
+		},
+		MemesPath: memesPath,
+	}
+}
+func registerTestTool(t *testing.T, r *Registry, name string, fn func(context.Context, json.RawMessage) (ToolResult, error)) {
+	t.Helper()
+	if err := r.Register(Tool{
+		Definition: ToolFunction{Name: name, Description: name, Parameters: json.RawMessage(`{"type":"object"}`)},
+		Timeout:    5 * time.Second,
+		Execute:    fn,
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 func groupLine(id, text string) Incoming {
 	m := input(id, text)
@@ -30,13 +85,13 @@ func checkDecision(t *testing.T, s *Store, n int, status string) {
 	end := time.Now().Add(3 * time.Second)
 	for time.Now().Before(end) {
 		var got string
-		if err := s.db.QueryRow("SELECT status FROM interaction_decisions WHERE id=$1", n).Scan(&got); err == nil && got == status {
+		if err := s.db.QueryRow("SELECT status FROM decisions WHERE id=$1", n).Scan(&got); err == nil && got == status {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	var got string
-	err := s.db.QueryRow("SELECT status FROM interaction_decisions WHERE id=$1", n).Scan(&got)
+	err := s.db.QueryRow("SELECT status FROM decisions WHERE id=$1", n).Scan(&got)
 	t.Fatalf("decision %d got %s %v want %s", n, got, err, status)
 }
 func TestInteractionShadow(t *testing.T) {
@@ -72,14 +127,14 @@ func TestInteractionShadow(t *testing.T) {
 		t.Fatal(batch)
 	}
 	var count int
-	var candidate, target string
-	if err := s.db.QueryRow("SELECT (SELECT count(*) FROM tasks),candidate,target_id FROM interaction_decisions WHERE id=2").Scan(&count, &candidate, &target); err != nil || count != 0 || candidate != "zdjd" || target != "b" || len(f.sent) != 0 {
-		t.Fatal(count, candidate, target, err)
+	var candidate, target, agent, route string
+	if err := s.db.QueryRow("SELECT (SELECT count(*) FROM tasks),candidate,target_id,agent,route FROM decisions WHERE id=2").Scan(&count, &candidate, &target, &agent, &route); err != nil || count != 0 || candidate != "zdjd" || target != "b" || agent != "social" || route != RouteAmbient || len(f.sent) != 0 {
+		t.Fatal(count, candidate, target, agent, route, err)
 	}
 }
 func TestInteractionLiveAndReply(t *testing.T) {
 	c := socialConfig()
-	c.Interaction.Shadow = false
+	setSocialShadow(&c, false)
 	model := fakeModel{fn: func(ctx context.Context, p Preset, msg []Message) (Message, error) {
 		if p.Model != "social" {
 			return Message{Role: "assistant", Content: "任务回复"}, nil
@@ -117,7 +172,7 @@ func TestInteractionResetCancels(t *testing.T) {
 		return Message{Role: "assistant", Content: `{"action":"say","target":1,"text":"late"}`}, nil
 	}}
 	c := socialConfig()
-	c.Interaction.Shadow = false
+	setSocialShadow(&c, false)
 	b, s, f := setupBot(t, c, model)
 	receive(t, b, groupLine("a", "old"))
 	select {
@@ -135,7 +190,7 @@ func TestInteractionResetCancels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := s.SocialHistory(m.Key(), gen, 10, 0)
+	rows, err := s.TimelineHistory(m.Key(), gen, 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,39 +204,38 @@ func TestInteractionResetCancels(t *testing.T) {
 func TestInteractionConfigAndValidation(t *testing.T) {
 	c := testConfig()
 	c.Directory = t.TempDir()
-	if err := c.loadInteraction(); err != nil || c.Interaction.Enabled {
+	agentDir := filepath.Join(c.Directory, ".agent")
+	socialDir := filepath.Join(agentDir, "social")
+	if err := os.MkdirAll(socialDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(c.Directory, ".interaction")
-	if err := os.Mkdir(dir, 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(socialDir, "prompt.md"), []byte("群聊"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "prompt.md"), []byte("群聊"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(socialDir, "config.json"), []byte(`{"shadow_mode":true,"max_reply_chars":80,"context_bytes":4096}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(socialDir, "capabilities.json"), []byte(`{"decision_mode":true}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, g := range []string{"other", "group"} {
-		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(fmt.Sprintf(`{"enabled":true,"groups":["%s"]}`, g)), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(agentDir, "routing.json"), []byte(fmt.Sprintf(`{"private":"","mention":"","ambient":"","groups":{"%s":{"ambient":"social"}}}`, g)), 0600); err != nil {
 			t.Fatal(err)
 		}
-		err := c.loadInteraction()
+		err := c.loadAgents()
 		if (err == nil) != (g == "group") {
 			t.Fatal(g, err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"enabled":true,"groups":["group"],"window_seconds":600,"debounce_ms":1500,"max_wait_ms":5000}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.loadInteraction(); err != nil {
-		t.Fatalf("legacy debounce/window_seconds config should remain compatible: %v", err)
-	}
-	if !c.Interaction.Shadow {
-		t.Fatal("unsafe default")
+	spec := c.Agents["social"]
+	if !spec.Config.ShadowMode {
+		t.Fatal("expected shadow_mode=true")
 	}
 	for out, want := range map[string]string{`{"action":"silent"}`: "ok", `{"action":"search"}`: "invalid", `{"action":"say","target":1,"text":"hey"}`: "duplicate", `{"action":"say","target":2,"text":"what"}`: "invalid", `{"action":"say","target":1,"text":"ok"} extra`: "invalid"} {
 		model := fakeModel{fn: func(context.Context, Preset, []Message) (Message, error) {
 			return Message{Role: "assistant", Content: out}, nil
 		}}
-		_, got := c.Interaction.decide(context.Background(), model, c.Presets["one"], socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "hey"}}})
+		_, got := spec.Decide(context.Background(), model, c.Presets["one"], socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "hey"}}}, nil, c, nil, nil)
 		if got != want {
 			t.Fatal(out, got)
 		}
@@ -220,8 +274,8 @@ func TestInteractionSerialQueueAndAccess(t *testing.T) {
 	ignored.UserID = "denied"
 	receive(t, b, ignored)
 	var rowCount int
-	if err := s.db.QueryRow("SELECT count(*) FROM social_messages").Scan(&rowCount); err != nil || rowCount != 0 {
-		t.Fatalf("unexpected social_messages rows: count=%d err=%v", rowCount, err)
+	if err := s.db.QueryRow("SELECT count(*) FROM messages").Scan(&rowCount); err != nil || rowCount != 0 {
+		t.Fatalf("unexpected messages rows: count=%d err=%v", rowCount, err)
 	}
 	receive(t, b, groupLine("2", "话题一"))
 	select {
@@ -252,7 +306,7 @@ func (m toolCaptureModel) Complete(ctx context.Context, p Preset, msgs []Message
 }
 
 func TestInteractionDecisionTool(t *testing.T) {
-	cfg := InteractionConfig{MaxChars: 20, Budget: 4096, prompt: "测试人格"}
+	spec := testDecisionSpec("测试人格", "", 20, 4096, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "兄弟们"}}}
 
 	cases := []struct {
@@ -328,7 +382,7 @@ func TestInteractionDecisionTool(t *testing.T) {
 				gotTools = tools
 				return Message{Role: "assistant", Content: "", ToolCalls: tc.calls}, nil
 			}}
-			d, status := cfg.decide(context.Background(), model, Preset{Model: "social"}, batch)
+			d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, nil, Config{}, nil, nil)
 			if len(gotTools) != 1 || gotTools[0].Function.Name != socialDecisionToolName {
 				t.Fatalf("unexpected tools passed: %+v", gotTools)
 			}
@@ -434,7 +488,7 @@ func TestNightlyReviewTool(t *testing.T) {
 }
 
 func TestSocialWebSearchLoop(t *testing.T) {
-	cfg := InteractionConfig{MaxChars: 40, Budget: 8192, prompt: "测试人格"}
+	spec := testDecisionSpec("测试人格", "", 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "kskbl 啥意思"}}}
 	var step int
 	var searchedQuery string
@@ -465,10 +519,14 @@ func TestSocialWebSearchLoop(t *testing.T) {
 			}},
 		}, nil
 	}}
-	d, status := cfg.decideWithSearch(context.Background(), model, Preset{Model: "social"}, batch, func(_ context.Context, query string) (string, error) {
-		searchedQuery = query
-		return "kskbl 常指口算卡比例等谐音梗", nil
+	reg := NewRegistry()
+	registerTestTool(t, reg, socialWebSearchToolName, func(_ context.Context, args json.RawMessage) (ToolResult, error) {
+		var q struct{ Query string }
+		_ = json.Unmarshal(args, &q)
+		searchedQuery = q.Query
+		return ToolResult{Content: "kskbl 常指口算卡比例等谐音梗"}, nil
 	})
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
 	if status != "ok" || d.Action != "say" || searchedQuery != "kskbl 是什么梗" {
 		t.Fatalf("unexpected result: status=%s d=%+v query=%q", status, d, searchedQuery)
 	}
@@ -477,7 +535,7 @@ func TestSocialWebSearchLoop(t *testing.T) {
 func TestSocialSearchAndSaveMeme(t *testing.T) {
 	dir := t.TempDir()
 	memesPath := filepath.Join(dir, "memes.json")
-	cfg := InteractionConfig{MaxChars: 40, Budget: 8192, prompt: "测试人格", memesPath: memesPath}
+	spec := testDecisionSpec("测试人格", memesPath, 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "曼波啥意思"}}}
 	var step int
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, _ []Message, tools []ToolDefinition) (Message, error) {
@@ -519,18 +577,21 @@ func TestSocialSearchAndSaveMeme(t *testing.T) {
 			return Message{}, nil
 		}
 	}}
-	d, status := cfg.decideWithHooks(context.Background(), model, Preset{Model: "social"}, batch, socialHooks{
-		search: func(context.Context, string) (string, error) {
-			return "赛马娘待兼诗歌剧的魔性口癖", nil
-		},
-		saveMeme: func(op memeOp) (string, error) {
-			added, updated, _, err := mergeMemes(memesPath, []memeOp{op}, maxMemeEntries)
-			if err != nil {
-				return "", err
-			}
-			return fmt.Sprintf("saved %d/%d", added, updated), nil
-		},
+	reg := NewRegistry()
+	registerTestTool(t, reg, socialWebSearchToolName, func(context.Context, json.RawMessage) (ToolResult, error) {
+		return ToolResult{Content: "赛马娘待兼诗歌剧的魔性口癖"}, nil
 	})
+	registerTestTool(t, reg, socialSaveMemeToolName, func(_ context.Context, args json.RawMessage) (ToolResult, error) {
+		var op memeOp
+		_ = json.Unmarshal(args, &op)
+		op.Action = "ADD"
+		added, updated, _, err := mergeMemes(memesPath, []memeOp{op}, maxMemeEntries)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		return ToolResult{Content: fmt.Sprintf("saved %d/%d", added, updated)}, nil
+	})
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
 	if status != "ok" || d.Action != "say" || d.Text != "曼波~" {
 		t.Fatalf("unexpected result: status=%s d=%+v", status, d)
 	}
@@ -584,7 +645,7 @@ func TestSearchMoegirl(t *testing.T) {
 func TestSocialMoegirlAndSaveMeme(t *testing.T) {
 	dir := t.TempDir()
 	memesPath := filepath.Join(dir, "memes.json")
-	cfg := InteractionConfig{MaxChars: 40, Budget: 8192, prompt: "测试人格", memesPath: memesPath}
+	spec := testDecisionSpec("测试人格", memesPath, 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "MJ宇宙是什么"}}}
 	var step int
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, _ []Message, tools []ToolDefinition) (Message, error) {
@@ -626,18 +687,23 @@ func TestSocialMoegirlAndSaveMeme(t *testing.T) {
 			return Message{}, nil
 		}
 	}}
-	d, status := cfg.decideWithHooks(context.Background(), model, Preset{Model: "social"}, batch, socialHooks{
-		moegirl: func(_ context.Context, query string) (string, error) {
-			return "词条: " + query + "\n内容:\nMJ宇宙指的是以二创角色“MJ蜘蛛侠”为核心的AI作品系列。", nil
-		},
-		saveMeme: func(op memeOp) (string, error) {
-			added, updated, _, err := mergeMemes(memesPath, []memeOp{op}, maxMemeEntries)
-			if err != nil {
-				return "", err
-			}
-			return fmt.Sprintf("saved %d/%d", added, updated), nil
-		},
+	reg := NewRegistry()
+	registerTestTool(t, reg, socialMoegirlToolName, func(_ context.Context, args json.RawMessage) (ToolResult, error) {
+		var q struct{ Query string }
+		_ = json.Unmarshal(args, &q)
+		return ToolResult{Content: "词条: " + q.Query + "\n内容:\nMJ宇宙指的是以二创角色“MJ蜘蛛侠”为核心的AI作品系列。"}, nil
 	})
+	registerTestTool(t, reg, socialSaveMemeToolName, func(_ context.Context, args json.RawMessage) (ToolResult, error) {
+		var op memeOp
+		_ = json.Unmarshal(args, &op)
+		op.Action = "ADD"
+		added, updated, _, err := mergeMemes(memesPath, []memeOp{op}, maxMemeEntries)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		return ToolResult{Content: fmt.Sprintf("saved %d/%d", added, updated)}, nil
+	})
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
 	if status != "ok" || d.Action != "say" || d.Text != "78元不烧心盒饭警告" {
 		t.Fatalf("unexpected result: status=%s d=%+v", status, d)
 	}
@@ -652,7 +718,7 @@ func TestSocialMemeHitSkipsMandatoryLookup(t *testing.T) {
 	if _, _, _, err := mergeMemes(memesPath, []memeOp{{Action: "ADD", Keyword: "MJ宇宙", Meaning: "MJ蜘蛛侠二创", ReplyStyle: "工地盒饭"}}, maxMemeEntries); err != nil {
 		t.Fatal(err)
 	}
-	cfg := InteractionConfig{MaxChars: 40, Budget: 8192, prompt: "测试人格", memesPath: memesPath}
+	spec := testDecisionSpec("测试人格", memesPath, 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "又刷到MJ宇宙了"}}}
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, msgs []Message, tools []ToolDefinition) (Message, error) {
 		if len(tools) != 3 {
@@ -677,13 +743,13 @@ func TestSocialMemeHitSkipsMandatoryLookup(t *testing.T) {
 			}},
 		}, nil
 	}}
-	d, status := cfg.decideWithHooks(context.Background(), model, Preset{Model: "social"}, batch, socialHooks{
-		moegirl: func(context.Context, string) (string, error) {
-			t.Fatal("moegirl should not be forced when meme matched")
-			return "", nil
-		},
-		saveMeme: func(memeOp) (string, error) { return "", nil },
+	reg := NewRegistry()
+	registerTestTool(t, reg, socialMoegirlToolName, func(context.Context, json.RawMessage) (ToolResult, error) {
+		t.Fatal("moegirl should not be forced when meme matched")
+		return ToolResult{}, nil
 	})
+	registerTestTool(t, reg, socialSaveMemeToolName, func(context.Context, json.RawMessage) (ToolResult, error) { return ToolResult{}, nil })
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
 	if status != "ok" || d.Action != "say" || d.Text != "工地盒饭78一份" {
 		t.Fatalf("unexpected result: status=%s d=%+v", status, d)
 	}
@@ -692,7 +758,7 @@ func TestSocialMemeHitSkipsMandatoryLookup(t *testing.T) {
 func TestSocialMustLookupNudgesPlainText(t *testing.T) {
 	dir := t.TempDir()
 	memesPath := filepath.Join(dir, "memes.json")
-	cfg := InteractionConfig{MaxChars: 40, Budget: 8192, prompt: "测试人格", memesPath: memesPath}
+	spec := testDecisionSpec("测试人格", memesPath, 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "这是什么新梗"}}}
 	var step int
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, _ []Message, tools []ToolDefinition) (Message, error) {
@@ -726,10 +792,10 @@ func TestSocialMustLookupNudgesPlainText(t *testing.T) {
 			return Message{}, nil
 		}
 	}}
-	d, status := cfg.decideWithHooks(context.Background(), model, Preset{Model: "social"}, batch, socialHooks{
-		moegirl:  func(context.Context, string) (string, error) { return "未收录", nil },
-		saveMeme: func(memeOp) (string, error) { return "", nil },
-	})
+	reg := NewRegistry()
+	registerTestTool(t, reg, socialMoegirlToolName, func(context.Context, json.RawMessage) (ToolResult, error) { return ToolResult{Content: "未收录"}, nil })
+	registerTestTool(t, reg, socialSaveMemeToolName, func(context.Context, json.RawMessage) (ToolResult, error) { return ToolResult{}, nil })
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
 	if status != "ok" || d.Action != "silent" || step != 3 {
 		t.Fatalf("unexpected result: status=%s d=%+v step=%d", status, d, step)
 	}
@@ -738,7 +804,7 @@ func TestSocialMustLookupNudgesPlainText(t *testing.T) {
 func TestSocialMustLookupRejectsEarlyDecision(t *testing.T) {
 	dir := t.TempDir()
 	memesPath := filepath.Join(dir, "memes.json")
-	cfg := InteractionConfig{MaxChars: 40, Budget: 8192, prompt: "测试人格", memesPath: memesPath}
+	spec := testDecisionSpec("测试人格", memesPath, 40, 8192, 4)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "这个梗没听过"}}}
 	var step int
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, msgs []Message, _ []ToolDefinition) (Message, error) {
@@ -780,17 +846,17 @@ func TestSocialMustLookupRejectsEarlyDecision(t *testing.T) {
 			return Message{}, nil
 		}
 	}}
-	d, status := cfg.decideWithHooks(context.Background(), model, Preset{Model: "social"}, batch, socialHooks{
-		moegirl:  func(context.Context, string) (string, error) { return "未收录", nil },
-		saveMeme: func(memeOp) (string, error) { return "", nil },
-	})
+	reg := NewRegistry()
+	registerTestTool(t, reg, socialMoegirlToolName, func(context.Context, json.RawMessage) (ToolResult, error) { return ToolResult{Content: "未收录"}, nil })
+	registerTestTool(t, reg, socialSaveMemeToolName, func(context.Context, json.RawMessage) (ToolResult, error) { return ToolResult{}, nil })
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
 	if status != "ok" || d.Action != "silent" || step != 3 {
 		t.Fatalf("unexpected result: status=%s d=%+v step=%d", status, d, step)
 	}
 }
 
 func TestSocialConfiguredMaxToolSteps(t *testing.T) {
-	cfg := InteractionConfig{MaxChars: 40, Budget: 8192, MaxToolSteps: 1, prompt: "测试人格"}
+	spec := testDecisionSpec("测试人格", "", 40, 8192, 1)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "查一下"}}}
 	var step int
 	model := toolCaptureModel{fn: func(_ context.Context, _ Preset, _ []Message, tools []ToolDefinition) (Message, error) {
@@ -822,9 +888,9 @@ func TestSocialConfiguredMaxToolSteps(t *testing.T) {
 			return Message{}, nil
 		}
 	}}
-	d, status := cfg.decideWithHooks(context.Background(), model, Preset{Model: "social"}, batch, socialHooks{
-		moegirl: func(context.Context, string) (string, error) { return "ok", nil },
-	})
+	reg := NewRegistry()
+	registerTestTool(t, reg, socialMoegirlToolName, func(context.Context, json.RawMessage) (ToolResult, error) { return ToolResult{Content: "ok"}, nil })
+	d, status := spec.Decide(context.Background(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
 	if status != "ok" || d.Action != "silent" || step != 2 {
 		t.Fatalf("unexpected result: status=%s d=%+v step=%d", status, d, step)
 	}
@@ -864,6 +930,10 @@ func TestSocialQuoteAudioAndImagesSync(t *testing.T) {
 		NoVisionModels: []NoVisionModel{{Provider: "chat", Model: "text-only"}},
 		Default:        DefaultChannels{Vision: DefaultImage{Provider: "vp", Model: "v-model"}},
 	}
+	spec := AgentSpec{
+		Name:         "social",
+		Capabilities: AgentCapabilities{DecisionMode: true, Quote: true, Audio: true, Vision: true},
+	}
 
 	var visionSys, visionQuestion string
 	var visionImages int
@@ -888,9 +958,8 @@ func TestSocialQuoteAudioAndImagesSync(t *testing.T) {
 			Images: []string{img1, img2, img3},
 		},
 	}
-	b := NewBot(cfg, nil, ft, &Agent{Config: cfg, Model: model, HTTP: asrSrv.Client()}, nil)
 
-	// 1. Quote resolution via transport.Quote + quoted audio ASR + 4-image cap (3 quoted + 2 current -> 4).
+	// 1. Unified quote + audio + vision preprocessing (3 quoted + 2 current -> 4 images).
 	in := Incoming{
 		SelfID:  "bot",
 		ID:      "m1",
@@ -903,52 +972,56 @@ func TestSocialQuoteAudioAndImagesSync(t *testing.T) {
 		Audio:   wavB64,
 		Images:  []string{img4, img5},
 	}
-	in = b.prepareSocialQuote(t.Context(), cfg, in, nil)
+	prep, err := PrepareInputMedia(t.Context(), MediaPrepOptions{
+		Config: cfg, Spec: spec, Preset: Preset{Provider: "chat", Model: "text-only"},
+		Incoming: in, Strict: false, Transport: ft, Model: model, HTTP: asrSrv.Client(), LogSource: "social",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if ft.quoteCalls != 1 {
 		t.Fatalf("expected 1 Quote call, got %d", ft.quoteCalls)
 	}
-	if !strings.Contains(in.Text, "[引用内容]") || !strings.Contains(in.Text, `"张三"`) || !strings.Contains(in.Text, "看看这个梗") || !strings.Contains(in.Text, "[引用语音转写]\n引用里的语音内容") || !strings.Contains(in.Text, "[引用图片 3 张，附在本轮图片列表开头]") || !strings.Contains(in.Text, "[当前发言]\n笑死") {
-		t.Fatalf("unexpected quoted text: %q", in.Text)
+	outText := prep.Incoming.Text
+	if !strings.Contains(outText, "[引用内容]") || !strings.Contains(outText, `"张三"`) || !strings.Contains(outText, "看看这个梗") || !strings.Contains(outText, "[引用语音转写]\n引用里的语音内容") || !strings.Contains(outText, "[引用图片 3 张，附在本轮图片列表开头]") || !strings.Contains(outText, "[当前发言]\n笑死") || !strings.Contains(outText, "[语音转写]\n当前发的语音内容") {
+		t.Fatalf("unexpected quoted/audio text: %q", outText)
 	}
-	if len(in.Images) != 4 || in.Images[0] != img1 || in.Images[3] != img4 {
-		t.Fatalf("expected 3 quoted + 1 current = 4 images in order, got %d", len(in.Images))
+	if len(prep.ResolvedImages) != 4 || prep.ResolvedImages[0] != img1 || prep.ResolvedImages[3] != img4 {
+		t.Fatalf("expected 3 quoted + 1 current = 4 images in order, got %d", len(prep.ResolvedImages))
 	}
-
-	// 2. Current audio ASR.
-	in = b.prepareSocialAudio(t.Context(), cfg, in)
-	if !strings.Contains(in.Text, "[语音转写]\n当前发的语音内容") {
-		t.Fatalf("expected current audio transcript, got %q", in.Text)
-	}
-
-	// 3. Vision routing uses vision_prompt.md and appends [图片解读].
-	out, direct, keepImg := b.prepareSocialImages(t.Context(), cfg, "bot:group:g1", Preset{Provider: "chat", Model: "text-only"}, in)
-	if len(direct) != 0 || keepImg {
-		t.Fatalf("expected interpreted images to be inlined as text, got direct=%d keepImg=%v", len(direct), keepImg)
+	if len(prep.DirectImages) != 0 || prep.KeepHasImage {
+		t.Fatalf("expected interpreted images to be inlined as text, got direct=%d keepImg=%v", len(prep.DirectImages), prep.KeepHasImage)
 	}
 	if visionSys != "统一识图提示词" || visionImages != 4 || !strings.Contains(visionQuestion, "引用里的语音内容") {
 		t.Fatalf("unexpected vision request: sys=%q images=%d q=%q", visionSys, visionImages, visionQuestion)
 	}
-	if !strings.Contains(out.Text, "[图片解读]\n画面里是一只戴墨镜的柴犬") {
-		t.Fatalf("expected [图片解读] block, got %q", out.Text)
+	if !strings.Contains(outText, "[图片解读]\n画面里是一只戴墨镜的柴犬") {
+		t.Fatalf("expected [图片解读] block, got %q", outText)
 	}
 
-	// 4. Preloaded quote avoids duplicate get_msg call, and unset web_provider degrades audio gracefully.
+	// 2. Preloaded quote avoids duplicate get_msg call, and unset web_provider degrades audio gracefully.
 	noWebCfg := cfg
 	noWebCfg.Tools.WebProvider = ""
 	preloaded := &QuotedMessage{UserID: "333", Name: "王五", Text: "旧消息", Audio: wavB64}
-	in2 := b.prepareSocialQuote(t.Context(), noWebCfg, Incoming{SelfID: "bot", Kind: "group", ChatID: "g1", Text: "回一下", ReplyID: "q2", Audio: wavB64}, preloaded)
-	in2 = b.prepareSocialAudio(t.Context(), noWebCfg, in2)
+	prep2, err := PrepareInputMedia(t.Context(), MediaPrepOptions{
+		Config: noWebCfg, Spec: spec, Preset: Preset{Provider: "chat", Model: "text-only"},
+		Incoming: Incoming{SelfID: "bot", Kind: "group", ChatID: "g1", Text: "回一下", ReplyID: "q2", Audio: wavB64},
+		Quote:    preloaded, Strict: false, Transport: ft, Model: model, LogSource: "social",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if ft.quoteCalls != 1 {
 		t.Fatalf("preloaded quote should not trigger another Quote call, got %d", ft.quoteCalls)
 	}
-	if !strings.Contains(in2.Text, "[引用语音]") || !strings.Contains(in2.Text, "[语音]") {
-		t.Fatalf("expected graceful audio fallback tags, got %q", in2.Text)
+	if !strings.Contains(prep2.Incoming.Text, "[引用语音]") || !strings.Contains(prep2.Incoming.Text, "[语音]") {
+		t.Fatalf("expected graceful audio fallback tags, got %q", prep2.Incoming.Text)
 	}
 }
 
 func TestBuildSocialBatchHistoryAndReplyLinks(t *testing.T) {
 	now := time.Now()
-	rows := []SocialMessage{
+	rows := []StoredMessage{
 		{ID: 10, MessageID: "m1", Role: "user", Speaker: "张三", UserID: "111", Content: "发张图", HasImage: true, Created: now.Add(-2 * time.Minute)},
 		{ID: 11, MessageID: "m2", Role: "assistant", Speaker: "Bot", UserID: "bot", Content: "这是任务型Agent的回复", Created: now.Add(-1 * time.Minute)},
 		{ID: 12, MessageID: "m3", Role: "user", Speaker: "李四", UserID: "222", Content: "[引用内容]\n原发言者 {\"name\":\"张三\",\"user_id\":\"111\"}\n发张图\n[当前发言]\n太典了", ReplyID: "m1", HasImage: true, Created: now},
@@ -999,7 +1072,7 @@ func TestSocialSkillAssetsAndScriptExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := Config{DataDir: t.TempDir(), Tools: ToolSettings{SkillsDir: skillsRoot, HostTools: true, AllowShell: true}}
+	c := Config{DataDir: t.TempDir(), Tools: ToolSettings{SkillsDir: skillsRoot}}
 	socialTask := &toolTask{}
 	defer func() {
 		if socialTask.dir != "" {
@@ -1008,8 +1081,29 @@ func TestSocialSkillAssetsAndScriptExecution(t *testing.T) {
 	}()
 
 	memesPath := filepath.Join(t.TempDir(), "memes.json")
-	icfg := InteractionConfig{MaxChars: 40, Budget: 16384, Timeout: 5, MaxToolSteps: 6, prompt: "测试人格", memesPath: memesPath}
+	spec := AgentSpec{
+		Name:   "social",
+		Prompt: "测试人格",
+		Config: AgentBasicConfig{MaxReplyChars: 40, ContextBytes: 16384, RequestSeconds: 5, MaxSteps: 6},
+		Capabilities: AgentCapabilities{
+			DecisionMode:   true,
+			MoegirlSearch:  true,
+			ReadSkill:      true,
+			AttachFile:     true,
+			RunSkill:       true,
+			Shell:          false,
+			Memes:          true,
+			MemeLookupGate: true,
+		},
+		MemesPath: memesPath,
+	}
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "档位停小南梁"}}}
+
+	// Build registry using shared BuildAgentRegistry (with Shell=false).
+	reg, err := BuildAgentRegistry(c, spec, skills, CapabilityDeps{})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Case A: read_skill on step 1 satisfies lookup gate; step 2 attaches image + image-only say.
 	var step int
@@ -1064,15 +1158,7 @@ func TestSocialSkillAssetsAndScriptExecution(t *testing.T) {
 		}
 	}}
 
-	hooks := socialHooks{
-		moegirl:    func(context.Context, string) (string, error) { return "未收录", nil },
-		skillDesc:  buildReadSkillDescription(skills),
-		readSkill:  func(args json.RawMessage) (ToolResult, error) { return executeReadSkill(c, socialTask, skills, args) },
-		attachFile: func(args json.RawMessage) (ToolResult, error) { return executeAttachFile(c, socialTask, args) },
-		listDir:    func(args json.RawMessage) (ToolResult, error) { return executeListDir(c, socialTask, args) },
-		runSkill:   func(ctx context.Context, args json.RawMessage) (ToolResult, error) { return executeSkillScript(ctx, c, socialTask, args, skills) },
-	}
-	d, status := icfg.decideWithHooks(t.Context(), model, Preset{Model: "social"}, batch, hooks)
+	d, status := spec.Decide(t.Context(), model, Preset{Model: "social"}, batch, reg, c, socialTask, nil)
 	if status != "ok" || d.Action != "say" || d.Text != "" || len(d.Attachments) != 1 || d.Attachments[0].Name != "liang_zi.png" {
 		t.Fatalf("unexpected image-only skill decision: status=%s d=%+v", status, d)
 	}
@@ -1080,9 +1166,10 @@ func TestSocialSkillAssetsAndScriptExecution(t *testing.T) {
 		t.Fatalf("unexpected formatted candidate: %q", cand)
 	}
 
-	// Case B: executeSkillScript MUST reject arbitrary shell command even when AllowShell=true.
-	if _, err := executeSkillScript(t.Context(), c, socialTask, json.RawMessage(`{"command":"echo hacked"}`), skills); err == nil {
-		t.Fatal("expected arbitrary shell command to be rejected for social agent")
+	// Case B: run_command MUST reject arbitrary shell command when Capabilities.Shell=false.
+	shellCtx := context.WithValue(t.Context(), taskKey{}, socialTask)
+	if _, err := invoke(shellCtx, reg, "run_command", `{"command":"echo hacked"}`); err == nil {
+		t.Fatal("expected arbitrary shell command to be rejected when shell capability is disabled")
 	}
 
 	// Case C: Failed attach_file paired with submit_decision must NOT finalize decision; allows retry & deduplicates attachments.
@@ -1118,7 +1205,7 @@ func TestSocialSkillAssetsAndScriptExecution(t *testing.T) {
 			return Message{}, nil
 		}
 	}}
-	d2, status2 := icfg.decideWithHooks(t.Context(), retryModel, Preset{Model: "social"}, batch, hooks)
+	d2, status2 := spec.Decide(t.Context(), retryModel, Preset{Model: "social"}, batch, reg, c, socialTask, nil)
 	if status2 != "ok" || d2.Action != "say" || d2.Text != "梁子" || len(d2.Attachments) != 1 || retryStep != 3 {
 		t.Fatalf("unexpected retry/dedupe result: status=%s step=%d d=%+v", status2, retryStep, d2)
 	}
@@ -1135,7 +1222,7 @@ func TestSocialBudgetTrimsOldMemesAndReportsOversizeDetail(t *testing.T) {
 	}
 
 	// Budget is large enough for sys + tools + 1 new line, but too small if old history + huge meme stay attached.
-	cfg := InteractionConfig{MaxChars: 40, Budget: 2600, prompt: "测试人格", memesPath: memesPath}
+	spec := testDecisionSpec("测试人格", memesPath, 40, 2600, 4)
 	batch := socialBatch{Lines: []socialLine{
 		{Number: 1, New: false, Text: "早前提过一次旧梗"},
 		{Number: 2, New: true, Text: "现在只发个问号?"},
@@ -1147,21 +1234,21 @@ func TestSocialBudgetTrimsOldMemesAndReportsOversizeDetail(t *testing.T) {
 		}
 		return Message{Role: "assistant", Content: `{"action":"silent"}`}, nil
 	}}
-	_, status := cfg.decide(t.Context(), model, Preset{Model: "social"}, batch)
+	_, status := spec.Decide(t.Context(), model, Preset{Model: "social"}, batch, nil, Config{}, nil, nil)
 	if status != "ok" || len(gotBatch.Lines) != 1 || len(gotBatch.MatchedMemes) != 0 {
 		t.Fatalf("expected old line and its meme to be trimmed instead of oversize, got status=%s batch=%+v", status, gotBatch)
 	}
 
 	// Tiny budget triggers oversize with detailed diagnostic breakdown.
-	tinyCfg := InteractionConfig{MaxChars: 40, Budget: 200, prompt: "测试人格"}
-	d, status := tinyCfg.decide(t.Context(), model, Preset{Model: "social"}, socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "hi"}}})
+	tinySpec := testDecisionSpec("测试人格", "", 40, 200, 4)
+	d, status := tinySpec.Decide(t.Context(), model, Preset{Model: "social"}, socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "hi"}}}, nil, Config{}, nil, nil)
 	if status != "oversize" || !strings.Contains(d.errDetail, "budget=200") || !strings.Contains(d.errDetail, "sys=") || !strings.Contains(d.errDetail, "tools=") || !strings.Contains(d.errDetail, "user=") {
 		t.Fatalf("expected oversize with byte breakdown, got status=%s detail=%q", status, d.errDetail)
 	}
 }
 
 func TestSocialPlainTextAfterToolNudgesToSubmitDecision(t *testing.T) {
-	cfg := InteractionConfig{MaxChars: 100, Budget: 16384, Timeout: 5, MaxToolSteps: 6, prompt: "测试人格"}
+	spec := testDecisionSpec("测试人格", "", 100, 16384, 6)
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "用 bili-video-reader 读一下"}}}
 
 	var step int
@@ -1197,11 +1284,11 @@ func TestSocialPlainTextAfterToolNudgesToSubmitDecision(t *testing.T) {
 		}
 	}}
 
-	d, status := cfg.decideWithHooks(t.Context(), model, Preset{Model: "social"}, batch, socialHooks{
-		readSkill: func(json.RawMessage) (ToolResult, error) {
-			return ToolResult{Content: "# bili-video-reader\n读取视频并返回总结"}, nil
-		},
+	reg := NewRegistry()
+	registerTestTool(t, reg, socialReadSkillToolName, func(context.Context, json.RawMessage) (ToolResult, error) {
+		return ToolResult{Content: "# bili-video-reader\n读取视频并返回总结"}, nil
 	})
+	d, status := spec.Decide(t.Context(), model, Preset{Model: "social"}, batch, reg, Config{}, nil, nil)
 	if status != "ok" || d.Action != "say" || !strings.Contains(d.Text, "2.1万播") || !sawSkillReminder || !sawPlainTextNudge || step != 3 {
 		t.Fatalf("expected auto-nudge recovery, got status=%s step=%d reminder=%v nudge=%v d=%+v", status, step, sawSkillReminder, sawPlainTextNudge, d)
 	}
@@ -1212,7 +1299,7 @@ func TestSocialPlainTextAfterToolNudgesToSubmitDecision(t *testing.T) {
 		stubbornCalls++
 		return Message{Role: "assistant", Content: "我就不调工具"}, nil
 	}}
-	_, status2 := cfg.decide(t.Context(), stubbornModel, Preset{Model: "social"}, batch)
+	_, status2 := spec.Decide(t.Context(), stubbornModel, Preset{Model: "social"}, batch, nil, Config{}, nil, nil)
 	if status2 != "invalid" || stubbornCalls != 2 {
 		t.Fatalf("expected single nudge then invalid, got status=%s calls=%d", status2, stubbornCalls)
 	}

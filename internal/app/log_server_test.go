@@ -47,13 +47,17 @@ func TestLogHubAndHTTPHandlers(t *testing.T) {
 }
 
 func TestSocialDecideFenceAndReason(t *testing.T) {
-	v := InteractionConfig{Budget: 4096, MaxChars: 10}
+	spec := AgentSpec{
+		Name:         "social",
+		Config:       AgentBasicConfig{ContextBytes: 4096, MaxReplyChars: 10},
+		Capabilities: AgentCapabilities{DecisionMode: true},
+	}
 	batch := socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "hi"}}}
 
 	fenced := fakeModel{fn: func(_ context.Context, _ Preset, _ []Message) (Message, error) {
 		return Message{Role: "assistant", Content: "```json\n{\"action\":\"say\",\"target\":1,\"text\":\"hello\"}\n```"}, nil
 	}}
-	d, status := v.decide(t.Context(), fenced, Preset{Model: "m"}, batch)
+	d, status := spec.Decide(t.Context(), fenced, Preset{Model: "m"}, batch, nil, Config{}, nil, nil)
 	if status != "ok" || d.Text != "hello" {
 		t.Fatalf("expected ok for fenced json, got %s %+v", status, d)
 	}
@@ -61,7 +65,7 @@ func TestSocialDecideFenceAndReason(t *testing.T) {
 	badTarget := fakeModel{fn: func(_ context.Context, _ Preset, _ []Message) (Message, error) {
 		return Message{Role: "assistant", Content: `{"action":"say","target":99,"text":"hello"}`}, nil
 	}}
-	d, status = v.decide(t.Context(), badTarget, Preset{Model: "m"}, batch)
+	d, status = spec.Decide(t.Context(), badTarget, Preset{Model: "m"}, batch, nil, Config{}, nil, nil)
 	if status != "invalid" || !strings.Contains(d.errDetail, "target=99") {
 		t.Fatalf("expected invalid target reason, got %s %q", status, d.errDetail)
 	}
@@ -73,8 +77,8 @@ func TestSocialKitMemesAndMerge(t *testing.T) {
 	if err := os.WriteFile(memesPath, []byte(`[{"keyword":"old","meaning":"m0","reply_style":"r0"}]`), 0644); err != nil {
 		t.Fatal(err)
 	}
-	v := InteractionConfig{prompt: "静态人格", memesPath: memesPath, MaxChars: 80}
-	if sys := v.system(); strings.Contains(sys, `"keyword":"old"`) {
+	spec := AgentSpec{Name: "social", Prompt: "静态人格", MemesPath: memesPath, Config: AgentBasicConfig{MaxReplyChars: 80}, Capabilities: AgentCapabilities{DecisionMode: true, Memes: true}}
+	if sys := spec.DecisionSystemPrompt(nil); strings.Contains(sys, `"keyword":"old"`) {
 		t.Fatalf("system prompt should stay static without memes: %s", sys)
 	}
 	matched, hitNew := matchedMemesForBatch(memesPath, socialBatch{Lines: []socialLine{{Number: 1, New: true, Text: "old joke"}}})
@@ -112,14 +116,13 @@ func TestSocialImageEnrichment(t *testing.T) {
 		}
 		return Message{Role: "assistant", Content: `{"action":"silent"}`}, nil
 	}}
-	b := &Bot{
-		cfg:   cfg,
-		agent: &Agent{Config: cfg, Model: model},
-	}
+	spec := AgentSpec{Name: "social", Capabilities: AgentCapabilities{DecisionMode: true, Vision: true}, Config: AgentBasicConfig{ContextBytes: 8192, MaxReplyChars: 80}}
 	inc := Incoming{SelfID: "bot", Kind: "group", ChatID: "1", ID: "m1", Text: "看这个", Images: []string{"data:image/png;base64,AA=="}}
-	out, direct, keepImg := b.prepareSocialImages(t.Context(), cfg, "bot:group:1", Preset{Provider: "chat", Model: "text-only"}, inc)
-	if !strings.Contains(out.Text, "[图片解读]\n一只猫在敲键盘") || len(direct) != 0 || keepImg {
-		t.Fatalf("expected image description in text, got text=%q direct=%d keepImg=%v", out.Text, len(direct), keepImg)
+	prep, err := PrepareInputMedia(t.Context(), MediaPrepOptions{
+		Config: cfg, Spec: spec, Preset: Preset{Provider: "chat", Model: "text-only"}, Incoming: inc, Strict: false, Model: model, LogSource: "social",
+	})
+	if err != nil || !strings.Contains(prep.Incoming.Text, "[图片解读]\n一只猫在敲键盘") || len(prep.DirectImages) != 0 || prep.KeepHasImage {
+		t.Fatalf("expected image description in text, got text=%q direct=%d keepImg=%v err=%v", prep.Incoming.Text, len(prep.DirectImages), prep.KeepHasImage, err)
 	}
 	if gotVisionSys != "自定义识图提示词" {
 		t.Fatalf("expected vision_prompt.md to be sent as system prompt, got %q", gotVisionSys)
@@ -133,12 +136,14 @@ func TestSocialImageEnrichment(t *testing.T) {
 		return Message{Role: "assistant", Content: `{"action":"silent"}`}, nil
 	}}
 	inc2 := Incoming{SelfID: "bot", Kind: "group", ChatID: "1", ID: "m2", Text: "看看", Images: []string{"data:image/png;base64,AA=="}}
-	_, direct2, keepImg2 := b.prepareSocialImages(t.Context(), cfg, "bot:group:1", Preset{Provider: "chat", Model: "omni"}, inc2)
-	if len(direct2) != 1 || !keepImg2 {
-		t.Fatalf("expected direct image pass, got len=%d keepImg=%v", len(direct2), keepImg2)
+	prep2, _ := PrepareInputMedia(t.Context(), MediaPrepOptions{
+		Config: cfg, Spec: spec, Preset: Preset{Provider: "chat", Model: "omni"}, Incoming: inc2, Strict: false, Model: directModel, LogSource: "social",
+	})
+	if len(prep2.DirectImages) != 1 || !prep2.KeepHasImage {
+		t.Fatalf("expected direct image pass, got len=%d keepImg=%v", len(prep2.DirectImages), prep2.KeepHasImage)
 	}
-	batch2 := socialBatch{Lines: []socialLine{{Number: 1, id: "m2", New: true, Text: "看看"}}, batchImages: direct2}
-	_, status := (InteractionConfig{Budget: 8192, MaxChars: 80}).decide(t.Context(), directModel, Preset{Provider: "chat", Model: "omni"}, batch2)
+	batch2 := socialBatch{Lines: []socialLine{{Number: 1, id: "m2", New: true, Text: "看看"}}, batchImages: prep2.DirectImages}
+	_, status := spec.Decide(t.Context(), directModel, Preset{Provider: "chat", Model: "omni"}, batch2, nil, cfg, nil, nil)
 	if status != "ok" || !sawImagePart {
 		t.Fatalf("expected direct vision part, status=%s sawImagePart=%v", status, sawImagePart)
 	}
